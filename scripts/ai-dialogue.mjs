@@ -61,7 +61,7 @@ async function open(available = true) {
 }
 async function options(opened) {
   if (await chat.locator('#options').evaluate(element => element.open) !== opened) {
-    await chat.locator('#options summary').click();
+    await chat.locator('#options > summary').click();
   }
 }
 async function selectProvider(value) {
@@ -150,13 +150,16 @@ try {
     const sender = __shizuku.avatar().webContents;
     const event = { sender, senderFrame: sender.mainFrame };
     const outcomes = [];
-    for (const [channel, argument] of [['dialogue:state'], ['dialogue:provider', 'openai'], ['dialogue:send', 'unauthorized fixture']]) {
+    for (const [channel, argument] of [
+      ['dialogue:state'], ['dialogue:provider', 'openai'], ['dialogue:send', 'unauthorized fixture'],
+      ['dialogue:memory-list'], ['dialogue:memory-save', 'unauthorized fixture'],
+    ]) {
       try { await ipcMain._invokeHandlers.get(channel)(event, argument); outcomes.push(false); }
       catch (error) { outcomes.push(error.message === 'Denied sender'); }
     }
     return outcomes;
   });
-  assert.deepEqual(rejected, [true, true, true]);
+  assert.deepEqual(rejected, [true, true, true, true, true]);
   assert.equal(await avatar.evaluate(() => typeof window.dialogue), 'undefined');
   checks.push('Registered dialogue state/provider/send handlers reject the actual avatar sender (API sender-admission test); the avatar has no dialogue bridge.');
 
@@ -169,9 +172,13 @@ try {
     text: document.body.textContent,
   }));
   assert.deepEqual(bridge.keys, [
-    'cancel', 'clear', 'close', 'getState', 'mouth', 'onChanged', 'onSpeech', 'onSpeechStop',
-    'reportVoice', 'send', 'setProvider', 'setVoice', 'stopVoice',
+    'cancel', 'clear', 'close', 'getState', 'listSharedMemories', 'mouth', 'onChanged', 'onSpeech', 'onSpeechStop',
+    'reportVoice', 'saveSharedMemory', 'send', 'setProvider', 'setVoice', 'stopVoice',
   ]);
+  assert.deepEqual(await chat.evaluate(async () => [
+    await window.dialogue.listSharedMemories(),
+    await window.dialogue.saveSharedMemory('shared-memory is not configured', null, null),
+  ]), [null, 'error']);
   for (const key of ['require', 'process', 'companion', 'ownTestHook']) assert.equal(bridge[key], 'undefined');
   assert.ok(!JSON.stringify(bridge).includes(fakeKey));
   assert.deepEqual(Object.keys(bridge.state.connection).sort(), ['available', 'contextCharacters', 'historyTurns', 'maxOutputTokens', 'model']);

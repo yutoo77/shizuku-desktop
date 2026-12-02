@@ -1,34 +1,51 @@
 import { createVoicePlayback } from './voice-playback.mjs';
+import { recoveredDraftPlacement, submittedDraftOutcome } from './dialogue-draft.mjs';
+import type { CoreProvider, SharedMemory } from './adaptive-core.mjs';
+import type { DialogueProvider } from './dialogue-session.mjs';
 
 interface DialogueSnapshot {
   status: 'idle' | 'pending' | 'error';
   messages: Array<{ id: string; role: 'user' | 'assistant'; text: string }>;
   error: string | null;
-  provider: 'local-demo' | 'openai';
+  delivery?: 'not-sent' | 'uncertain' | null;
+  partial?: string | null;
+  provider: DialogueProvider;
   inputLimit: number;
   connection: { available: boolean; model: string; historyTurns: number; contextCharacters: number; maxOutputTokens: number };
   voice: { enabled: boolean; status: 'idle' | 'synthesizing' | 'ready' | 'playing' | 'error'; error: string | null; id: number };
+  initiative?: { available: boolean; modelAvailable: boolean; display: boolean; speak: boolean; model: boolean; text: string | null };
+  core: { configured: boolean; provider: CoreProvider | null; managementAvailable: boolean;
+    connection?: 'unchecked' | 'ready' | 'legacy' | 'reconnect'; streaming?: boolean; coordinatedVoice?: boolean };
 }
 
 interface DialogueBridge {
   getState(): Promise<DialogueSnapshot>;
   onChanged(callback: (snapshot: DialogueSnapshot) => void): () => void;
   send(text: string): Promise<boolean>;
-  setProvider(provider: 'local-demo' | 'openai'): Promise<boolean>;
+  setProvider(provider: DialogueProvider): Promise<boolean>;
+  listSharedMemories(): Promise<SharedMemory[] | null>;
+  saveSharedMemory(text: string, id: string | null, revision: number | null): Promise<'saved' | 'conflict' | 'error'>;
+  setSharedMemoryEnabled(id: string, revision: number, content: string, enabled: boolean): Promise<'saved' | 'conflict' | 'error'>;
+  openSharedMemorySettings(): Promise<boolean>;
   cancel(): Promise<void>;
   clear(): Promise<void>;
   close(): Promise<void>;
   setVoice(enabled: boolean): Promise<boolean>;
   stopVoice(): Promise<void>;
+  manualActivity(): Promise<void>;
+  setInitiative(kind: 'display' | 'speak' | 'model', enabled: boolean): Promise<boolean>;
+  voicePermit(id: number): Promise<number>;
+  voiceSilent(id: number): Promise<boolean>;
   reportVoice(id: number, state: string): Promise<boolean>;
   mouth(id: number, vowel: string | null, weight: number): Promise<boolean>;
   onSpeech(callback: (packet: import('./voice-playback.mjs').VoicePacket) => void): () => void;
-  onSpeechStop(callback: (id: number) => void): () => void;
+  onSpeechStop(callback: (id: number, confirm: boolean) => void): () => void;
 }
 
 const bridge = (window as unknown as { dialogue: DialogueBridge }).dialogue;
 const conversation = document.querySelector<HTMLElement>('.conversation')!;
 const messages = document.querySelector<HTMLElement>('#messages')!;
+const partial = document.querySelector<HTMLElement>('#partial')!;
 const input = document.querySelector<HTMLTextAreaElement>('#message')!;
 const form = document.querySelector<HTMLFormElement>('#composer')!;
 const send = document.querySelector<HTMLButtonElement>('#send')!;
@@ -37,19 +54,46 @@ const clear = document.querySelector<HTMLButtonElement>('#clear')!;
 const close = document.querySelector<HTMLButtonElement>('#close')!;
 const error = document.querySelector<HTMLElement>('#error')!;
 const pending = document.querySelector<HTMLElement>('#pending')!;
+const recovery = document.querySelector<HTMLElement>('#recovery')!;
+const reconnectCore = document.querySelector<HTMLButtonElement>('#core-reconnect')!;
+const restoreDraft = document.querySelector<HTMLButtonElement>('#restore-draft')!;
 const latest = document.querySelector<HTMLButtonElement>('#latest')!;
 const empty = document.querySelector<HTMLElement>('#empty')!;
 const options = document.querySelector<HTMLDetailsElement>('#options')!;
 const provider = document.querySelector<HTMLSelectElement>('#provider')!;
 const providerStatus = document.querySelector<HTMLElement>('#provider-status')!;
 const openaiOption = document.querySelector<HTMLOptionElement>('#openai-option')!;
+const coreOption = document.querySelector<HTMLOptionElement>('#core-option')!;
+const shared = document.querySelector<HTMLDetailsElement>('#shared-memory')!;
+const sharedLoad = document.querySelector<HTMLButtonElement>('#shared-memory-load')!;
+const sharedSelect = document.querySelector<HTMLSelectElement>('#shared-memory-select')!;
+const sharedText = document.querySelector<HTMLTextAreaElement>('#shared-memory-text')!;
+const sharedSave = document.querySelector<HTMLButtonElement>('#shared-memory-save')!;
+const sharedUse = document.querySelector<HTMLButtonElement>('#shared-memory-use')!;
+const sharedManage = document.querySelector<HTMLButtonElement>('#shared-memory-manage')!;
+const sharedStatus = document.querySelector<HTMLElement>('#shared-memory-status')!;
+let sharedItems: SharedMemory[] = [];
+let sharedBusy = false;
+let sharedNeedsReload = false;
+let sharedEpoch = 0;
 const connectionHelp = document.querySelector<HTMLElement>('#connection-help')!;
 const aiDetails = document.querySelector<HTMLElement>('#ai-details')!;
 const aiLimits = document.querySelector<HTMLElement>('#ai-limits')!;
 const transmission = document.querySelector<HTMLElement>('#transmission')!;
 const voiceToggle = document.querySelector<HTMLInputElement>('#voice')!;
+const voiceLane = document.querySelector<HTMLElement>('#voice-lane')!;
+const initiativeSettings = document.querySelector<HTMLElement>('#initiative-options')!;
+const initiativeModelRow = document.querySelector<HTMLElement>('#initiative-model-row')!;
+const initiativeModelNote = document.querySelector<HTMLElement>('#initiative-model-note')!;
+const initiativeLine = document.querySelector<HTMLElement>('#initiative-line')!;
+const initiativeToggles = {
+  display: document.querySelector<HTMLInputElement>('#initiative-display')!,
+  speak: document.querySelector<HTMLInputElement>('#initiative-speak')!,
+  model: document.querySelector<HTMLInputElement>('#initiative-model')!,
+};
 let voiceRevision = 0;
 const playback = createVoicePlayback({
+  permit: id => bridge.voicePermit(id),
   onMouth: (id: number, vowel: string | null, weight: number) => { void bridge.mouth(id, vowel, weight).catch(() => {}); },
   onState: (id: number, state: string) => { void bridge.reportVoice(id, state).catch(() => {}); },
 });
@@ -67,6 +111,31 @@ let renderedMessages: DialogueSnapshot['messages'] = [];
 let scrollForSend = false;
 let unreadReply = false;
 let sendFocusController: AbortController | null = null;
+type DraftReceipt = { source: string; provider: DialogueProvider; seen: Set<string>; clearedAt: number | null; dispatched: boolean };
+let draftReceipt: DraftReceipt | null = null;
+let recoveredDraft: string | null = null;
+
+function preserveDraft(receipt: DraftReceipt): string {
+  const placement = recoveredDraftPlacement(receipt, { input: input.value, version: draftVersion, composing });
+  if (placement === 'restore') { input.value = receipt.source; ++draftVersion; }
+  if (placement === 'keep-separately') {
+    recoveredDraft = receipt.source;
+    return '前の入力は戻せます。';
+  }
+  return '入力は残っています。';
+}
+
+function reconcileDraft(): void {
+  const receipt = draftReceipt;
+  if (!receipt?.dispatched || submitting || changing) return;
+  const outcome = submittedDraftOutcome(snapshot, receipt);
+  if (!outcome) return;
+  draftReceipt = null;
+  if (outcome === 'complete') return;
+  const suffix = preserveDraft(receipt);
+  operationError = outcome === 'not-sent' ? (snapshot?.error ?? '送信されませんでした。') + suffix
+    : (snapshot?.error ? snapshot.error + ' ' : '') + '届いたか確認できません。' + suffix;
+}
 
 function nearLatest(): boolean {
   return conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 48;
@@ -83,15 +152,39 @@ function render(): void {
   const speaking = !!snapshot?.voice && ['synthesizing', 'ready', 'playing'].includes(snapshot.voice.status);
   const limit = snapshot?.inputLimit ?? 1000;
   const isAI = snapshot?.provider === 'openai';
-  providerStatus.textContent = isAI ? 'OpenAI・従量課金' : 'お試し・AI未接続';
-  send.textContent = isAI ? 'OpenAIへ送る' : '送る';
-  transmission.hidden = !isAI;
+  const isCore = snapshot?.provider === 'adaptive-core';
+  const coreAI = isCore && snapshot?.core.provider === 'openai';
+  const disconnected = isCore && snapshot?.core.connection === 'reconnect';
+  const coreBadge = disconnected ? 'Adaptive・再接続が必要' : coreAI ? 'Adaptive・OpenAI'
+    : snapshot?.core.provider === 'ollama' ? 'Adaptive・Ollama（端末内）' : 'Adaptive・定型文';
+  providerStatus.textContent = isCore ? coreBadge : isAI ? 'OpenAI・従量課金' : 'お試し・AI未接続';
+  send.textContent = isAI || coreAI ? 'OpenAIへ送る' : '送る';
+  transmission.hidden = !isAI && !coreAI;
+  transmission.textContent = coreAI ? 'Adaptiveを通じて、会話と関連する共有記憶をOpenAIへ送ります（従量課金）。' : '入力と直近の会話をOpenAIへ送ります。';
   provider.disabled = !snapshot || changing || composing;
   if (!changing) provider.value = snapshot?.provider ?? 'local-demo';
   openaiOption.disabled = !snapshot?.connection?.available;
-  connectionHelp.textContent = snapshot?.connection?.available
-    ? 'OpenAIを選び、送信したときだけ通信します。'
-    : 'OpenAIのキーが未設定です。起動手順の「AI会話」を確認してね。';
+  coreOption.hidden = coreOption.disabled = !snapshot?.core.configured;
+  shared.hidden = !isCore;
+  if (!isCore && (shared.open || sharedItems.length || sharedText.value || sharedBusy)) {
+    ++sharedEpoch;
+    shared.open = false; sharedBusy = false; sharedNeedsReload = false;
+    sharedItems = []; sharedSelect.length = 1; sharedText.value = ''; sharedStatus.textContent = '';
+  }
+  const memory = selectedMemory();
+  sharedLoad.disabled = sharedManage.disabled = sharedText.disabled = sharedBusy || changing || disconnected;
+  sharedSelect.disabled = sharedSave.disabled = sharedUse.disabled = sharedBusy || changing || disconnected || sharedNeedsReload;
+  sharedSave.disabled ||= !sharedText.value.trim();
+  sharedUse.disabled ||= sharedText.value !== memory?.content;
+  sharedUse.hidden = typeof memory?.enabled !== 'boolean';
+  sharedUse.textContent = memory?.enabled === false ? '利用を再開' : '利用を止める';
+  sharedManage.hidden = !isCore || !snapshot?.core.managementAvailable;
+  connectionHelp.textContent = isCore ? '会話履歴はこの窓だけ。承認した記憶だけをAdaptiveと共有します。'
+    : isAI ? 'OpenAIへ送る操作をしたときだけ通信します。'
+    : snapshot?.core.configured ? '「Adaptiveと共有」で、同じしずくの記憶を使えます。'
+    : snapshot?.core.coordinatedVoice ? '共有Coreの設定を確認してね。お試しの文字対話は使えます。'
+    : snapshot?.connection?.available ? 'OpenAIを選び、送信したときだけ通信します。'
+    : '設定なしで、用意された短い返答を試せます。';
   aiDetails.hidden = !isAI;
   if (snapshot?.connection) {
     const config = snapshot.connection;
@@ -99,13 +192,36 @@ function render(): void {
   }
   input.disabled = changing;
   input.maxLength = limit;
-  send.disabled = !snapshot || waiting || changing || !input.value.trim() || input.value.length > limit;
+  send.disabled = !snapshot || waiting || changing || disconnected || !input.value.trim() || input.value.length > limit;
+  reconnectCore.hidden = !disconnected;
+  reconnectCore.disabled = waiting || changing || composing;
+  restoreDraft.hidden = recoveredDraft === null;
+  restoreDraft.disabled = waiting || changing || composing;
+  restoreDraft.textContent = input.value ? '前の入力に切り替える' : '前の入力を戻す';
+  recovery.hidden = reconnectCore.hidden && restoreDraft.hidden;
   voiceToggle.checked = snapshot?.voice?.enabled ?? false;
   voiceToggle.disabled = !snapshot || submitting || changing || composing || (waiting && !voiceToggle.checked);
+  voiceLane.hidden = !snapshot?.core.coordinatedVoice;
+  const initiative = snapshot?.initiative;
+  initiativeSettings.hidden = !initiative?.available;
+  initiativeModelRow.hidden = !initiative?.modelAvailable;
+  initiativeModelNote.hidden = !initiative?.modelAvailable;
+  initiativeToggles.display.checked = initiative?.display === true;
+  initiativeToggles.speak.checked = initiative?.speak === true;
+  initiativeToggles.speak.disabled = !voiceToggle.checked && !initiative?.speak;
+  initiativeToggles.model.checked = initiative?.model === true;
+  initiativeLine.hidden = !initiative?.text;
+  if (initiativeLine.textContent !== (initiative?.text ?? '')) initiativeLine.textContent = initiative?.text ?? '';
   cancel.hidden = !waiting && !speaking;
   cancel.disabled = changing;
   clear.disabled = !snapshot || changing;
-  pending.textContent = waiting ? '返事を待っています…' : speaking ? (snapshot?.voice.status === 'playing' ? '話しています…' : '声を準備しています…') : '';
+  const interim = snapshot?.status === 'pending' && snapshot.provider === 'adaptive-core' ? (snapshot.partial ?? '') : '';
+  const followInterim = nearLatest() || scrollForSend;
+  if (partial.textContent !== interim) partial.textContent = interim;
+  partial.hidden = interim.length === 0;
+  if (interim && followInterim) conversation.scrollTop = conversation.scrollHeight;
+  pending.textContent = waiting ? (interim ? '返事を受け取っています…' : '返事を待っています…')
+    : speaking ? (snapshot?.voice.status === 'playing' ? '話しています…' : '声を準備しています…') : '';
   error.textContent = operationError || snapshot?.error || snapshot?.voice?.error || '';
   const next = snapshot?.messages ?? [];
   empty.hidden = next.length > 0;
@@ -161,14 +277,19 @@ async function refresh(): Promise<void> {
     if (disposed || version !== requestVersion) return;
     operationError ||= '会話の状態を確認できませんでした。一度閉じて、もう一度呼んでね。';
   }
+  reconcileDraft();
   render();
 }
 
 async function submit(): Promise<void> {
   const text = input.value.trim();
-  if (!snapshot || submitting || changing || snapshot.status === 'pending' || !text || input.value.length > snapshot.inputLimit) return;
+  if (!snapshot || submitting || changing || snapshot.status === 'pending' || !text || input.value.length > snapshot.inputLimit
+      || (snapshot.provider === 'adaptive-core' && snapshot.core.connection === 'reconnect')) return;
   const version = ++operationVersion;
   const submittedDraft = draftVersion;
+  const receipt: DraftReceipt = { source: input.value, provider: snapshot.provider,
+    seen: new Set(snapshot.messages.map(row => row.id)), clearedAt: null, dispatched: false };
+  draftReceipt = receipt;
   // Disabling the clicked send button can move focus to the document body.
   // Remember only that explicit click, and give it up if the user moves on.
   let returnToInput = document.hasFocus() && document.activeElement === send;
@@ -200,28 +321,32 @@ async function submit(): Promise<void> {
       }
     }
     if (disposed || version !== operationVersion) { playback.stop(); return; }
+    receipt.dispatched = true;
     const accepted = await bridge.send(text);
     if (disposed || version !== operationVersion) return;
     if (accepted && submittedDraft === draftVersion && !composing) {
       input.value = '';
-      draftVersion++;
+      receipt.clearedAt = ++draftVersion;
       if (returnToInput && !composing && document.hasFocus()
         && (document.activeElement === send || document.activeElement === document.body || document.activeElement === document.documentElement)) {
         input.focus({ preventScroll: true });
       }
     } else if (!accepted) {
       playback.stop();
-      operationError = '送れませんでした。少し待ってから、もう一度試してね。';
+      draftReceipt = null;
+      operationError = '送信されませんでした。' + preserveDraft(receipt);
     }
   } catch {
     if (disposed || version !== operationVersion) return;
     playback.stop();
-    operationError = '送れませんでした。入力は残しています。';
+    operationError = (receipt.dispatched ? '届いたか確認できません。' : '送信されませんでした。') + preserveDraft(receipt);
+    draftReceipt = null;
   } finally {
     focusController.abort();
     if (sendFocusController === focusController) sendFocusController = null;
     if (!disposed && version === operationVersion) {
       submitting = false;
+      reconcileDraft();
       render();
       await refresh();
     }
@@ -240,6 +365,8 @@ async function changeConversation(action: 'cancel' | 'clear'): Promise<void> {
   if (action === 'clear') {
     input.value = '';
     draftVersion++;
+    recoveredDraft = null;
+    draftReceipt = null;
     options.open = false;
   }
   render();
@@ -251,7 +378,6 @@ async function changeConversation(action: 'cancel' | 'clear'): Promise<void> {
   } finally {
     if (!disposed && version === operationVersion) {
       changing = false;
-      render();
       await refresh();
     }
   }
@@ -273,9 +399,10 @@ async function closeConversation(): Promise<void> {
   }
 }
 
-async function changeProvider(): Promise<void> {
-  const value = provider.value;
-  if (disposed || changing || composing || (value !== 'local-demo' && value !== 'openai')) return;
+async function changeProvider(value = provider.value): Promise<void> {
+  if (disposed || changing || composing || (value !== 'local-demo' && value !== 'openai' && value !== 'adaptive-core')) return;
+  const previous = snapshot?.provider;
+  const keepDraft = value === 'adaptive-core' || previous === 'adaptive-core';
   sendFocusController?.abort(); sendFocusController = null;
   const version = ++operationVersion;
   requestVersion++;
@@ -285,8 +412,24 @@ async function changeProvider(): Promise<void> {
   try {
     const accepted = await bridge.setProvider(value);
     if (disposed || version !== operationVersion) return;
-    if (accepted) { input.value = ''; draftVersion++; }
-    else operationError = '切り替えられませんでした。接続設定を確認してね。';
+    if (accepted) {
+      if (!keepDraft && previous !== value) {
+        input.value = ''; draftVersion++; recoveredDraft = null;
+      } else if (draftReceipt && submittedDraftOutcome(snapshot, draftReceipt) !== 'complete') {
+        preserveDraft(draftReceipt);
+      }
+      draftReceipt = null;
+      if (previous === 'adaptive-core' && value === 'adaptive-core') {
+        // Memory editors were loaded through the earlier connection; never
+        // apply them to the new instance until explicitly read back.
+        ++sharedEpoch; sharedBusy = false;
+        if (sharedSelect.value || sharedItems.length) {
+          sharedNeedsReload = true;
+          sharedStatus.textContent = 'つなぎ直しました。記憶を読み込み直してね。';
+        }
+      }
+    } else operationError = value === 'adaptive-core'
+      ? 'つながりませんでした。Adaptiveの起動を確認してね。' : '切り替えられませんでした。接続設定を確認してね。';
   } catch {
     if (disposed || version !== operationVersion) return;
     operationError = '切り替えられませんでした。一度閉じて、もう一度呼んでね。';
@@ -314,7 +457,10 @@ async function changeVoice(): Promise<void> {
   }
 }
 
-input.addEventListener('input', () => { draftVersion++; render(); });
+input.addEventListener('input', event => {
+  draftVersion++; render();
+  if (event.isTrusted && snapshot?.core.coordinatedVoice) void bridge.manualActivity().catch(() => {});
+});
 conversation.addEventListener('scroll', updateLatest, { passive: true });
 window.addEventListener('resize', updateLatest);
 latest.addEventListener('click', () => {
@@ -338,14 +484,108 @@ cancel.addEventListener('click', () => { void changeConversation('cancel'); });
 clear.addEventListener('click', () => { void changeConversation('clear'); });
 close.addEventListener('click', () => { void closeConversation(); });
 provider.addEventListener('change', () => { void changeProvider(); });
+reconnectCore.addEventListener('click', () => { void changeProvider('adaptive-core'); });
+restoreDraft.addEventListener('click', () => {
+  if (recoveredDraft === null || restoreDraft.disabled) return;
+  const current = input.value;
+  input.value = recoveredDraft;
+  recoveredDraft = current.trim() ? current : null;
+  draftVersion++;
+  if (document.hasFocus() && document.activeElement === restoreDraft) input.focus({ preventScroll: true });
+  render();
+});
 voiceToggle.addEventListener('change', () => { void changeVoice(); });
+for (const kind of ['display', 'speak', 'model'] as const) {
+  initiativeToggles[kind].addEventListener('change', event => {
+    if (!event.isTrusted) return;
+    void bridge.setInitiative(kind, initiativeToggles[kind].checked).finally(() => { void refresh(); }).catch(() => {});
+  });
+}
+function selectedMemory(): SharedMemory | undefined {
+  return sharedItems.find(row => row.id === sharedSelect.value);
+}
+
+function displayMemories(items: SharedMemory[]): boolean {
+  const prior = selectedMemory();
+  const updated = items.find(item => item.id === prior?.id);
+  sharedItems = items;
+  sharedSelect.length = 1;
+  for (const item of items) sharedSelect.add(new Option(item.content.slice(0, 35) + (item.enabled === false ? '（利用停止中）' : ''), item.id));
+  sharedSelect.value = updated?.id ?? '';
+  if (prior && updated?.revision !== prior.revision) sharedText.value = updated?.content ?? '';
+  sharedNeedsReload = false;
+  return !!prior && !updated;
+}
+
+async function manageShared(run: (isCurrent: () => boolean) => Promise<void>, failure: string): Promise<void> {
+  if (sharedBusy || changing || snapshot?.provider !== 'adaptive-core') return;
+  const epoch = sharedEpoch;
+  const isCurrent = () => !disposed && sharedEpoch === epoch && snapshot?.provider === 'adaptive-core';
+  sharedBusy = true; render();
+  try { await run(isCurrent); }
+  catch { if (isCurrent()) sharedStatus.textContent = failure; }
+  finally { if (isCurrent()) { sharedBusy = false; render(); } }
+}
+
+sharedLoad.addEventListener('click', () => void manageShared(async isCurrent => {
+  const items = await bridge.listSharedMemories();
+  if (!isCurrent()) return;
+  if (!items) throw new Error('Shared list unavailable');
+  sharedStatus.textContent = displayMemories(items) ? '選んだ記憶は見つかりませんでした。' : '読み込みました。';
+}, '記憶を読み込めませんでした。'));
+sharedSelect.addEventListener('change', () => {
+  sharedText.value = selectedMemory()?.content ?? '';
+  sharedStatus.textContent = '';
+  render();
+});
+sharedText.addEventListener('input', render);
+
+function markConflict(): void {
+  sharedNeedsReload = true;
+  sharedStatus.textContent = '別の場所で更新されています。記憶を読み込み直してね。';
+}
+
+sharedSave.addEventListener('click', () => void manageShared(async isCurrent => {
+  if (sharedNeedsReload || !sharedText.value.trim()) return;
+  const item = selectedMemory();
+  const outcome = await bridge.saveSharedMemory(sharedText.value, item?.id ?? null, item?.revision ?? null);
+  if (!isCurrent()) return;
+  if (outcome === 'conflict') { markConflict(); return; }
+  if (outcome !== 'saved') throw new Error('Shared save failed');
+  sharedItems = []; sharedSelect.length = 1; sharedText.value = '';
+  sharedStatus.textContent = '共有記憶に保存しました。';
+}, '記憶を保存できませんでした。'));
+sharedUse.addEventListener('click', () => void manageShared(async isCurrent => {
+  const item = selectedMemory();
+  if (sharedNeedsReload || typeof item?.enabled !== 'boolean' || sharedText.value !== item.content) return;
+  const enabled = !item.enabled;
+  const outcome = await bridge.setSharedMemoryEnabled(item.id, item.revision, item.content, enabled);
+  if (!isCurrent()) return;
+  if (outcome === 'conflict') { markConflict(); return; }
+  if (outcome !== 'saved') throw new Error('Shared use update failed');
+  // Do not reuse a stale revision if the write succeeded but the refresh failed.
+  sharedNeedsReload = true;
+  try {
+    const items = await bridge.listSharedMemories();
+    if (isCurrent() && items) displayMemories(items);
+  } catch { /* Keep the write result, but require a fresh revision. */ }
+  if (isCurrent()) sharedStatus.textContent = sharedNeedsReload ? '変更しました。記憶を読み込み直してね。'
+    : enabled ? 'この記憶の利用を再開しました。' : 'この記憶の利用を止めました。';
+}, '記憶の利用設定を変更できませんでした。'));
+sharedManage.addEventListener('click', event => {
+  if (!event.isTrusted || sharedManage.hidden) return;
+  void manageShared(async isCurrent => {
+    const opened = await bridge.openSharedMemorySettings();
+    if (isCurrent()) sharedStatus.textContent = opened ? '' : '同じAdaptiveを開けません。CoreとWebの起動を確認してね。';
+  }, '同じAdaptiveを開けません。CoreとWebの起動を確認してね。');
+});
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || event.isComposing || composing || event.keyCode === 229) return;
   event.preventDefault();
   if (options.open) {
     const focusedSetting = options.contains(document.activeElement);
     options.open = false;
-    if (focusedSetting && document.hasFocus()) options.querySelector<HTMLElement>('summary')?.focus({ preventScroll: true });
+    if (focusedSetting && document.hasFocus()) options.querySelector<HTMLElement>(':scope > summary')?.focus({ preventScroll: true });
     return;
   }
   void closeConversation();
@@ -362,17 +602,26 @@ const unsubscribe = bridge.onChanged(value => {
   requestVersion++;
   snapshot = value;
   if (value.status === 'error' || value.voice?.status === 'error' || !value.voice?.enabled) playback.stop();
+  reconcileDraft();
   render();
 });
 const unsubscribeSpeech = bridge.onSpeech(packet => {
   if (disposed || !Number.isSafeInteger(packet.id) || packet.id <= voiceRevision) return;
   voiceRevision = packet.id;
-  void playback.play(packet);
+  if (changing || !snapshot?.voice?.enabled || snapshot.status === 'error') return;
+  if (packet.initiative === true) {
+    void playback.prepare().then(ready => {
+      if (disposed || changing || voiceRevision !== packet.id || !snapshot?.voice?.enabled || !snapshot.initiative?.speak) return;
+      if (!ready) { void bridge.reportVoice(packet.id, 'error').catch(() => {}); return; }
+      return playback.play(packet);
+    });
+  } else void playback.play(packet);
 });
-const unsubscribeSpeechStop = bridge.onSpeechStop(id => {
+const unsubscribeSpeechStop = bridge.onSpeechStop((id, confirm) => {
   if (disposed || !Number.isSafeInteger(id) || id < voiceRevision) return;
   voiceRevision = id;
-  playback.stop();
+  const silence = playback.stop();
+  if (confirm === true) void silence.then(stopped => stopped && bridge.voiceSilent(id)).catch(() => {});
 });
 window.addEventListener('unload', () => {
   disposed = true;

@@ -17,17 +17,38 @@
         <select id="provider" disabled>
           <option value="local-demo">お試し（定型文）</option>
           <option value="openai" id="openai-option" disabled>OpenAI（従量課金）</option>
+          <option value="adaptive-core" id="core-option" hidden disabled>Adaptiveと共有</option>
         </select>
-        <p>切り替えると会話と入力を消します。</p>
+        <p>切り替えると会話は新しくなります。Adaptiveとの切り替えでは下書きを残します。</p>
         <p id="connection-help">接続設定を確認しています。</p>
         <div id="ai-details" hidden>
           <p id="ai-limits"></p>
           <p>アプリには保存しません。OpenAI側には不正利用の監視などの保存条件があります。中止しても、送信済みの処理や課金が止まるとは限りません。</p>
         </div>
         <label class="voice-toggle"><input id="voice" type="checkbox" disabled> 声で話す</label>
-        <p class="voice-help">VOICEVOX:冥鳴ひまり<br>このPCのVOICEVOXを起動して使います。次の返答から読み上げ、閉じるとオフに戻ります。</p>
+        <p class="voice-help">VOICEVOX:冥鳴ひまり<br>このPCのVOICEVOXを起動して使います。次の返答から読み上げ、閉じるとオフに戻ります。<span id="voice-lane" hidden><br>音声には発話権に対応したCoreが必要です。</span></p>
+        <div id="initiative-options" hidden>
+          <label class="voice-toggle"><input id="initiative-display" type="checkbox"> 会話後の提案を見る</label>
+          <label class="voice-toggle"><input id="initiative-speak" type="checkbox"> 会話後の提案を声で聞く</label>
+          <label class="voice-toggle" id="initiative-model-row" hidden><input id="initiative-model" type="checkbox"> 提案にもOpenAIを使う（従量課金）</label>
+          <p id="initiative-model-note" hidden>直近の会話と関連する承認済みの記憶をOpenAIへ送ります。</p>
+          <p>関連する承認済みの記憶があるときだけ。この窓を閉じるとオフに戻ります。</p>
+        </div>
         <p>この窓を閉じると、アプリ内の会話は消えます。入力は1回1000文字、表示は直近40件までです。</p>
         <button id="clear" type="button">会話を消す</button>
+        <details id="shared-memory" hidden>
+          <summary>共有する記憶</summary>
+          <p>承認して保存した内容は、両方のアプリから使えます。</p>
+          <button id="shared-memory-load" type="button">記憶を読み込む</button>
+          <label for="shared-memory-select" class="sr-only">編集する記憶</label>
+          <select id="shared-memory-select"><option value="">新しい経験</option></select>
+          <label for="shared-memory-text" class="sr-only">保存する内容</label>
+          <textarea id="shared-memory-text" rows="2" maxlength="500" placeholder="共有する経験を入力"></textarea>
+          <button id="shared-memory-save" type="button">承認して保存</button>
+          <button id="shared-memory-use" type="button" hidden>利用を止める</button>
+          <button id="shared-memory-manage" type="button" hidden>記憶・接し方をWebで確認</button>
+          <p id="shared-memory-status" role="status"></p>
+        </details>
       </div>
     </details>
     <button id="close" class="icon-button" type="button" aria-label="会話を閉じる">×</button>
@@ -36,11 +57,17 @@
     <section class="conversation" aria-label="会話" tabindex="-1">
       <p id="empty">うん、ここにいるよ。</p>
       <div id="messages" role="log" aria-label="会話の履歴" aria-live="polite" aria-relevant="additions text"></div>
+      <p id="partial" class="message assistant partial" aria-hidden="true" hidden></p>
     </section>
     <button id="latest" type="button" aria-controls="messages" hidden>新しい返事 ↓</button>
   </div>
   <form id="composer">
     <p id="error" role="alert"></p>
+    <p id="initiative-line" role="status" hidden></p>
+    <div id="recovery" hidden>
+      <button id="core-reconnect" type="button" hidden>つなぎ直す</button>
+      <button id="restore-draft" type="button" hidden>前の入力を戻す</button>
+    </div>
     <label class="sr-only" for="message">話しかける</label>
     <textarea id="message" aria-label="話しかける" placeholder="話しかける…" rows="2" maxlength="1000" enterkeyhint="send" spellcheck="false"></textarea>
     <p id="transmission" hidden>入力と直近の会話をOpenAIへ送ります。</p>

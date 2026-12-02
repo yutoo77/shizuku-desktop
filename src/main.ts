@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Tray, Menu, nativeImage, globalShortcut, screen, ipcMain, dialog, session, powerMonitor } from 'electron';
+import { app, BrowserWindow, Tray, Menu, nativeImage, globalShortcut, screen, ipcMain, dialog, session, powerMonitor, shell } from 'electron';
 import type { IpcMainEvent, IpcMainInvokeEvent, Rectangle } from 'electron';
 import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -12,19 +12,40 @@ import { followPlacement } from './follow-policy.mjs';
 import { WindowTracker, type TrackedWindow, type TrackingEvent, type FixtureWindow } from './window-tracker';
 import { DialogueWindowController, type DialogueConnection, type SpeechSynthesizer } from './dialogue-window';
 import { createOpenAIConnection } from './openai-reply.mjs';
+import { createAdaptiveCore } from './adaptive-core.mjs';
 import { createVoicevoxSpeech } from './voicevox-speech.mjs';
 
 // A user-owned key is captured only by the main-process adapter. Do not pass it
 // to renderer/native children or persist it. Test launches cannot use this key.
-const dialogueAI = createOpenAIConnection({ apiKey: process.env.SHIZUKU_TEST === '1' ? undefined : process.env.OPENAI_API_KEY });
+const isTestLaunch = process.env.SHIZUKU_TEST === '1';
+const personalScopes = ['OPENAI_ORG_ID', 'OPENAI_PROJECT_ID', 'OPENAI_ORGANIZATION', 'OPENAI_PROJECT', 'OPENAI_BASE_URL', 'AZURE_OPENAI_ENDPOINT', 'AZURE_OPENAI_API_KEY'];
+const dialogueAI = createOpenAIConnection({ apiKey: !isTestLaunch && process.env.ADAPTIVE_OPENAI_PERSONAL === '1'
+  && !personalScopes.some(name => process.env[name]) ? process.env.ADAPTIVE_PERSONAL_OPENAI_API_KEY : undefined });
 delete process.env.OPENAI_API_KEY;
+delete process.env.ADAPTIVE_PERSONAL_OPENAI_API_KEY;
+const testCoreMode = process.env.SHIZUKU_TEST_CORE;
+const testCoreProvider = testCoreMode === 'local-ollama' ? 'ollama' : testCoreMode === '1' ? 'mock' : undefined;
+const coreCoordinationRequired = (!isTestLaunch || Boolean(testCoreProvider)) &&
+  Boolean(process.env.ADAPTIVE_CORE_URL || process.env.ADAPTIVE_CORE_DESKTOP_TOKEN);
+const adaptiveCore = !isTestLaunch || testCoreProvider
+  ? createAdaptiveCore({
+    baseUrl: process.env.ADAPTIVE_CORE_URL, webUrl: process.env.ADAPTIVE_CORE_WEB_URL, token: process.env.ADAPTIVE_CORE_DESKTOP_TOKEN,
+    testProvider: isTestLaunch ? testCoreProvider : undefined,
+  })
+  : undefined;
+delete process.env.ADAPTIVE_CORE_DESKTOP_TOKEN;
+delete process.env.ADAPTIVE_CORE_WEB_TOKEN;
 
 const root = path.resolve(__dirname, '..');
 const work = path.join(root, 'work');
 const testDataName = process.env.SHIZUKU_TEST === '1' ? process.env.SHIZUKU_TEST_DATA : undefined;
 if (testDataName !== undefined && !/^[A-Za-z0-9_-]{1,80}$/.test(testDataName)) throw new Error('Invalid test data directory name');
-const dataRoot = testDataName ? path.join(work, testDataName) : work;
-const configPath = path.join(testDataName ? dataRoot : root, 'local.config.json');
+const profileArg = process.argv.find(arg => arg.startsWith('--profile='));
+const profileName = profileArg?.slice('--profile='.length);
+if (profileName !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,59}$/.test(profileName)) throw new Error('Invalid local profile name');
+const profileRoot = profileName ? path.join(work, 'profiles', profileName) : null;
+const dataRoot = testDataName ? path.join(work, testDataName) : profileRoot ?? work;
+const configPath = path.join(testDataName || profileRoot ? dataRoot : root, 'local.config.json');
 const avatarUrl = pathToFileURL(path.join(__dirname, 'index.html')).href;
 const controlsUrl = pathToFileURL(path.join(__dirname, 'controls.html')).href;
 let avatar: BrowserWindow | null = null;
@@ -235,6 +256,7 @@ function setPresence(nextFacing: unknown, nextQuiet: unknown) {
   cancelSeat();
   setMoveMode(false);
   facing = nextFacing; quiet = nextQuiet;
+  if (quiet) dialogue?.interruptInitiative();
   avatar.webContents.send('avatar:presence', { facing, quiet });
   saveSoon(); updateMenu();
 }
@@ -846,26 +868,40 @@ async function start() {
     if (!trusted(event, controls, controlsUrl)) throw new Error('Denied sender');
     return { model: modelPath ? path.basename(modelPath) : '', error: loadError, shortcuts, moving: moveMode, pointerPlacing: !!pointerPlacement, placementEscape, loaded: modelLoaded, scale, posture, facing, quiet, textureQuality, hasFavorite: !!favorite, seatCountdown, seating: !!pendingSeat, placementMessage, following: !!following, followCountdown, followReady: !!tracker?.ready, followMessage: followMessage() };
   });
+  let coreManagementTarget: string | null = null;
   dialogue = new DialogueWindowController({
     url: pathToFileURL(path.join(__dirname, 'dialogue.html')).href,
     preload: path.join(__dirname, 'dialogue-preload.cjs'), icon: icon(), area,
     anchor: () => avatar ? avatarBounds(avatar) : defaultBounds(area(), scale),
     canOpen: () => !quitting && !systemResting(), secure: secureWindow,
+    canInitiate: () => visible && modelLoaded && !quiet && !systemResting() && !moveMode,
     getReply: () => process.env.SHIZUKU_TEST === '1' ? dialogueTestReply : undefined,
     getAI: () => process.env.SHIZUKU_TEST === '1' ? dialogueTestAI : dialogueAI,
-    getSpeech: () => process.env.SHIZUKU_TEST === '1'
-      ? dialogueTestSpeech ?? (async () => { throw new Error('Voice fixture is not configured'); })
-      : createVoicevoxSpeech().synthesize,
+    adaptiveCore,
+    coreCoordinationRequired,
+    openMemorySettings: isTestLaunch
+      ? async target => { coreManagementTarget = target; }
+      : async target => { await shell.openExternal(target); },
+    getSpeech: process.env.SHIZUKU_TEST === '1'
+      ? () => dialogueTestSpeech ?? (async () => { throw new Error('Voice fixture is not configured'); })
+      : () => createVoicevoxSpeech().synthesize,
+    getSpeechStream: process.env.SHIZUKU_TEST === '1' ? undefined : () => createVoicevoxSpeech().stream,
+    voiceMetrics: process.argv.includes('--voice-metrics'),
     onMouth: (vowel, weight) => {
       if (avatar && !avatar.isDestroyed()) avatar.webContents.send('avatar:mouth', {
         vowel: visible && modelLoaded && !systemResting() ? vowel : null,
         weight: visible && modelLoaded && !systemResting() ? weight : 0,
       });
     },
-    onReply: () => {
+    onReply: (provider, reaction) => {
       if (visible && modelLoaded && !systemResting() && avatar && !avatar.isDestroyed()) {
-        avatar.webContents.send('avatar:called', Date.now() + 2600);
+        if (provider === 'adaptive-core') {
+          if (reaction) avatar.webContents.send('avatar:core-reaction', { reaction, expires: Date.now() + 520 });
+        } else avatar.webContents.send('avatar:called', Date.now() + 2600);
       }
+    },
+    onCancelPresentation: () => {
+      if (avatar && !avatar.isDestroyed()) avatar.webContents.send('avatar:core-reaction', null);
     },
   });
   tray = new Tray(icon());
@@ -902,6 +938,7 @@ async function start() {
   if (quitting || !avatar || avatar.isDestroyed()) return;
   if (visible) setVisible(true);
   if (!modelPath) openControls();
+  if (process.argv.includes('--open-dialogue')) dialogue?.open();
   if (process.env.SHIZUKU_METRICS === '1') {
     metricsTimer = setInterval(() => {
       metricSamples.push({ time: new Date().toISOString(), visible, loaded: modelLoaded, scale, processes: app.getAppMetrics(), windowTracker: { pid: tracker?.pid, ready: tracker?.ready, stats: tracker?.stats } });
@@ -913,6 +950,7 @@ async function start() {
     avatar: () => avatar, controls: () => controls, setVisible, reset, openControls, action,
     releaseStartupRead: () => { releaseStartupRead?.(); releaseStartupRead = undefined; },
     dialogue: () => dialogue?.window(), dialogueState: () => dialogue?.snapshot(),
+    coreManagementTarget: () => coreManagementTarget,
     openDialogue: () => dialogue?.open(), closeDialogue: () => dialogue?.close(),
     setDialogueReply: (reply: typeof dialogueTestReply) => { dialogueTestReply = reply; },
     setDialogueAI: (connection: DialogueConnection | undefined) => { dialogueTestAI = connection; },

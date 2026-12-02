@@ -1,4 +1,5 @@
-import { dialogueErrorMessage } from './dialogue-error.mjs';
+import { DialogueReplyError, dialogueErrorMessage } from './dialogue-error.mjs';
+import { isDesktopReaction } from './core-performance.mjs';
 
 /** Sessions own cancellation and RAM-only history; providers own transport. */
 export const DIALOGUE_LIMITS = Object.freeze({
@@ -9,8 +10,12 @@ export const DIALOGUE_LIMITS = Object.freeze({
 });
 
 /** @typedef {{id: string, role: 'user' | 'assistant', text: string}} DialogueMessage */
-/** @typedef {{status: 'idle' | 'pending' | 'error', messages: DialogueMessage[], error: string | null, provider: 'local-demo' | 'openai', inputLimit: number}} DialogueSnapshot */
-/** @typedef {(text: string, context: {signal: AbortSignal, history: DialogueMessage[]}) => Promise<string>} Reply */
+/** @typedef {'local-demo' | 'openai' | 'adaptive-core'} DialogueProvider */
+/** @typedef {{status: 'idle' | 'pending' | 'error', messages: DialogueMessage[], error: string | null, provider: DialogueProvider, inputLimit: number, partial: string | null, delivery: 'not-sent'|'uncertain'|null}} DialogueSnapshot */
+/** @typedef {import('./core-performance.mjs').DesktopReaction} DesktopReaction */
+/** @typedef {import('./adaptive-core.mjs').SpeechGuidance} SpeechGuidance */
+/** @typedef {import('./desktop-initiative.mjs').InitiativeDecision} InitiativeDecision */
+/** @typedef {(text: string, context: {signal: AbortSignal, history: DialogueMessage[], onPreview: (text:string) => void}) => Promise<string | {text: string, reaction?: DesktopReaction, speech?: SpeechGuidance, initiative?:InitiativeDecision}>} Reply */
 
 /** @type {Reply} */
 async function localReply(text) {
@@ -36,13 +41,13 @@ async function localReply(text) {
  * Replies receive the earlier messages, excluding the new text passed separately.
  * replyTimeoutMs is injectable for deterministic tests; production uses the default.
  * Input length uses UTF-16 code units, matching a textarea's maxlength.
- * @param {{reply?: Reply, provider?: 'local-demo' | 'openai', onChange?: (state: DialogueSnapshot) => void, replyTimeoutMs?: number}} [options]
+ * @param {{reply?: Reply, provider?: DialogueProvider, onChange?: (state: DialogueSnapshot) => void, onCommitted?: (text: string, reaction: DesktopReaction | null, speech: SpeechGuidance | null, initiative?:InitiativeDecision) => void, onFailure?: (error: unknown) => void, replyTimeoutMs?: number}} [options]
  */
 export function createDialogueSession(options = {}) {
   const reply = options.reply ?? localReply;
   const provider = options.provider ?? 'local-demo';
-  if (provider !== 'local-demo' && provider !== 'openai') throw new TypeError('Invalid provider');
-  if (provider === 'openai' && !options.reply) throw new TypeError('External provider requires a reply adapter');
+  if (provider !== 'local-demo' && provider !== 'openai' && provider !== 'adaptive-core') throw new TypeError('Invalid provider');
+  if (provider !== 'local-demo' && !options.reply) throw new TypeError('External provider requires a reply adapter');
   const timeoutMs = options.replyTimeoutMs ?? DIALOGUE_LIMITS.replyTimeoutMs;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new TypeError('replyTimeoutMs must be a positive finite number');
@@ -53,6 +58,10 @@ export function createDialogueSession(options = {}) {
   let status = 'idle';
   /** @type {string | null} */
   let error = null;
+  /** @type {string | null} */
+  let partial = null;
+  /** @type {DialogueSnapshot['delivery']} */
+  let delivery = null;
   let nextId = 0;
   let disposed = false;
   /** @type {{controller: AbortController, timer: ReturnType<typeof setTimeout> | null} | null} */
@@ -62,7 +71,7 @@ export function createDialogueSession(options = {}) {
   function snapshot() {
     return {
       status, messages: messages.map(message => ({ ...message })), error,
-      provider, inputLimit: DIALOGUE_LIMITS.inputCharacters,
+      provider, inputLimit: DIALOGUE_LIMITS.inputCharacters, partial, delivery,
     };
   }
 
@@ -81,6 +90,7 @@ export function createDialogueSession(options = {}) {
   function stopActive() {
     const operation = active;
     active = null;
+    partial = null;
     if (!operation) return;
     if (operation.timer !== null) clearTimeout(operation.timer);
     operation.controller.abort();
@@ -103,6 +113,7 @@ export function createDialogueSession(options = {}) {
     active = operation;
     status = 'pending';
     error = null;
+    delivery = null;
     messages.push({ id: String(++nextId), role: 'user', text: input });
     pruneHistory();
     operation.timer = setTimeout(() => {
@@ -110,6 +121,7 @@ export function createDialogueSession(options = {}) {
       stopActive();
       status = 'error';
       error = '返事が間に合わなかったよ。もう一度送ってみてね。';
+      delivery = 'uncertain';
       emit();
     }, timeoutMs);
     emit();
@@ -117,21 +129,42 @@ export function createDialogueSession(options = {}) {
     void Promise.resolve().then(async () => {
       if (disposed || active !== operation) return;
       try {
-        const answer = await reply(input, { signal: operation.controller.signal, history });
+        let lastPreviewAt = -Infinity;
+        const answer = await reply(input, { signal: operation.controller.signal, history, onPreview: (text) => {
+          if (provider !== 'adaptive-core' || disposed || active !== operation ||
+            typeof text !== 'string' || text.length > DIALOGUE_LIMITS.replyCharacters ||
+            performance.now() - lastPreviewAt < 40) return;
+          partial = text;
+          lastPreviewAt = performance.now();
+          emit();
+        } });
         if (disposed || active !== operation) return;
-        if (typeof answer !== 'string' || answer.length > DIALOGUE_LIMITS.replyCharacters ||
-            answer.trim().length === 0) throw new TypeError('Invalid reply');
+        const text = typeof answer === 'string' ? answer : provider === 'adaptive-core' ? answer?.text : null;
+        if (typeof text !== 'string' || text.length > DIALOGUE_LIMITS.replyCharacters ||
+            text.trim().length === 0) throw new TypeError('Invalid reply');
+        const reaction = provider === 'adaptive-core' && typeof answer === 'object'
+          && isDesktopReaction(answer?.reaction) ? answer.reaction : null;
+        const speech = provider === 'adaptive-core' && typeof answer === 'object' ? answer?.speech ?? null : null;
+        const initiative = provider === 'adaptive-core' && typeof answer === 'object' ? answer?.initiative ?? null : null;
         if (operation.timer !== null) clearTimeout(operation.timer);
         active = null;
-        messages.push({ id: String(++nextId), role: 'assistant', text: answer.trim() });
+        partial = null;
+        const committed = text.trim();
+        messages.push({ id: String(++nextId), role: 'assistant', text: committed });
         pruneHistory();
         status = 'idle';
         emit();
+        try {
+          if (initiative) options.onCommitted?.(committed, reaction, speech, initiative);
+          else options.onCommitted?.(committed, reaction, speech);
+        } catch { /* Presentation is best-effort. */ }
       } catch (failure) {
         if (disposed || active !== operation) return;
         stopActive();
         status = 'error';
         error = dialogueErrorMessage(failure);
+        delivery = failure instanceof DialogueReplyError ? failure.delivery ?? 'uncertain' : 'uncertain';
+        try { options.onFailure?.(failure); } catch { /* Keep cancellation independent of UI. */ }
         emit();
       }
     });
@@ -143,6 +176,7 @@ export function createDialogueSession(options = {}) {
     stopActive();
     status = 'idle';
     error = null;
+    delivery = null;
     emit();
   }
 
@@ -152,6 +186,7 @@ export function createDialogueSession(options = {}) {
     messages = [];
     status = 'idle';
     error = null;
+    delivery = null;
     emit();
   }
 
@@ -162,6 +197,7 @@ export function createDialogueSession(options = {}) {
     messages = [];
     status = 'idle';
     error = null;
+    delivery = null;
   }
 
   return { snapshot, send, cancel, clear, dispose };

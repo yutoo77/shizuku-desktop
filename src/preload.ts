@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import { isDesktopReaction, type DesktopReaction } from './core-performance.mjs';
 contextBridge.exposeInMainWorld('companion', {
   onMouth: (callback: (state: {vowel: 'aa'|'ih'|'ou'|'ee'|'oh'|null; weight: number}) => void) => {
     const listener = (_event: unknown, state: {vowel?: unknown; weight?: unknown} | null) => {
@@ -38,6 +39,19 @@ contextBridge.exposeInMainWorld('companion', {
     const listener = (_event: unknown, expiresAt: number) => callback(expiresAt);
     ipcRenderer.on('avatar:called', listener);
     return () => ipcRenderer.removeListener('avatar:called', listener);
+  },
+  onCoreReaction: (callback: (state: DesktopReaction | null) => void) => {
+    const listener = (_event: unknown, state: {reaction?: unknown; expires?: unknown} | null) => {
+      if (state === null) { callback(null); return; }
+      if (!state || typeof state.expires !== 'number' || !Number.isFinite(state.expires)
+        || !isDesktopReaction(state.reaction)) return;
+      const remaining = state.expires - Date.now();
+      if (remaining <= 0 || remaining > 600) return;
+      const { gesture, face, motion, expression } = state.reaction;
+      callback({ gesture, face, motion, expression });
+    };
+    ipcRenderer.on('avatar:core-reaction', listener);
+    return () => ipcRenderer.removeListener('avatar:core-reaction', listener);
   },
   onMoveMode: (callback: (state: {active: boolean; revision: number}) => void) => {
     const listener = (_event: unknown, state: {active: boolean; revision: number}) => callback(state);

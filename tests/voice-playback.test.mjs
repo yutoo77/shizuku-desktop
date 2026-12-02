@@ -17,7 +17,7 @@ function packet(id = 1, cues = [{ start: 0, end: 1, vowel: 'aa' }]) {
   return { id, audio: new ArrayBuffer(16), cues, duration: 1 };
 }
 
-function fixture() {
+function fixture(options = {}) {
   const contexts = [], mouths = [], states = [], intervals = new Map(), savedTicks = [];
   let intervalId = 0;
   const playback = createVoicePlayback({
@@ -29,8 +29,8 @@ function fixture() {
         decodeAudioData(data) { const operation = deferred(); this.decodes.push({ ...operation, data }); return operation.promise; },
         createBufferSource() {
           const source = {
-            buffer: null, onended: null, starts: 0, stops: 0, disconnects: 0,
-            connect() {}, disconnect() { this.disconnects++; }, start() { this.starts++; }, stop() { this.stops++; },
+            buffer: null, onended: null, starts: 0, stops: 0, disconnects: 0, stopTimes: [],
+            connect() {}, disconnect() { this.disconnects++; }, start() { this.starts++; }, stop(time) { this.stops++; this.stopTimes.push(time); },
           };
           this.sources.push(source);
           return source;
@@ -46,9 +46,48 @@ function fixture() {
       intervals.set(++intervalId, tick); savedTicks.push(tick); return intervalId;
     },
     clearIntervalImpl: id => intervals.delete(id),
+    ...options,
   });
   return { playback, contexts, mouths, states, intervals, savedTicks, tick() { for (const tick of [...intervals.values()]) tick(); } };
 }
+
+test('coordinated playback schedules cutoff using IPC request start and never trusts a late renewal', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 90_000;
+  const permissions = [];
+  const f = fixture({ clock: () => now, wallClock: () => now + 369_000, permit: id => {
+    assert.equal(id, 8);
+    const operation = deferred(); permissions.push(operation); return operation.promise;
+  } });
+  await f.playback.prepare();
+  const ctx = f.contexts[0]; ctx.currentTime = 5;
+  const playing = f.playback.play({ ...packet(8), coordinated: true });
+  ctx.decodes[0].resolve(buffer({ duration: 3 })); await Promise.resolve();
+  assert.equal(ctx.sources.length, 0);
+  now += 100; permissions[0].resolve(1000); await playing;
+  const source = ctx.sources[0];
+  assert.deepEqual(source.stopTimes, [5.78], 'late IPC time is subtracted; graph cutoff is armed immediately');
+  now += 700; ctx.currentTime += .7; t.mock.timers.tick(700);
+  assert.equal(permissions.length, 2);
+  now += 85; ctx.currentTime += .085;
+  permissions[1].resolve(5000); await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(source.stopTimes, [5.78, undefined], 'the old grant expired before the reply and was never extended');
+  assert.deepEqual(f.states, [[8, 'playing'], [8, 'error']]);
+  assert.deepEqual(f.mouths.at(-1), [8, null, 0]);
+});
+
+test('stop does not confirm renderer silence until audio context close actually resolves', async () => {
+  const f = fixture();
+  await f.playback.prepare();
+  const pending = deferred();
+  f.contexts[0].close = () => pending.promise;
+  const stopped = f.playback.stop();
+  let done = false;
+  void stopped.then(() => { done = true; });
+  await Promise.resolve(); assert.equal(done, false);
+  pending.resolve();
+  assert.equal(await stopped, true);
+});
 
 test('requires explicit preparation and invokes resume before prepare yields', async () => {
   const f = fixture();
@@ -110,6 +149,25 @@ test('natural end releases source, timer and context once; retained end and tick
   assert.equal(source.buffer, null);
   assert.equal(context.closed, 1);
   assert.equal(f.intervals.size, 0);
+});
+
+test('ordered segments reuse the gesture-prepared context but release tracks and mouth between packets', async () => {
+  const f = fixture();
+  await f.playback.prepare();
+  const context = f.contexts[0];
+  const first = f.playback.play({ ...packet(1), retainContext: true });
+  context.decodes[0].resolve(buffer()); await first;
+  context.sources[0].onended();
+  assert.equal(context.closed, 0);
+  assert.equal(context.sources[0].buffer, null);
+  assert.equal(f.intervals.size, 0);
+  assert.deepEqual(f.mouths.at(-1), [1, null, 0]);
+  const second = f.playback.play(packet(2));
+  context.decodes[1].resolve(buffer()); await second;
+  context.sources[1].onended();
+  assert.equal(context.closed, 1);
+  assert.equal(f.contexts.length, 1);
+  assert.deepEqual(f.states, [[1, 'playing'], [1, 'ended'], [2, 'playing'], [2, 'ended']]);
 });
 
 test('stop during decode prevents delayed audio and permits only a fresh prepared request', async () => {

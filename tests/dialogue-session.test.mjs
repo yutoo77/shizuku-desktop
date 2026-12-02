@@ -14,7 +14,7 @@ test('local demonstration identifies itself and gives original bounded-purpose r
   const session = createDialogueSession();
   try {
     assert.deepEqual(session.snapshot(), {
-      status: 'idle', messages: [], error: null, provider: 'local-demo', inputLimit: 1000,
+      status: 'idle', messages: [], error: null, provider: 'local-demo', inputLimit: 1000, partial: null, delivery: null,
     });
     session.send('あなたの名前は？');
     await flush();
@@ -27,6 +27,57 @@ test('local demonstration identifies itself and gives original bounded-purpose r
     }
     assert.match(session.snapshot().messages.at(-1).text, /短い返事のお試し/);
     assert.equal(session.snapshot().status, 'idle');
+  } finally { session.dispose(); }
+});
+
+test('Core preview is provisional and never retained or spoken after cancellation', async () => {
+  const first = deferred(), second = deferred(), played = [];
+  let preview;
+  const session = createDialogueSession({
+    provider: 'adaptive-core',
+    reply(text, context) {
+      preview = context.onPreview;
+      preview(text === '最初' ? '古い仮表示' : '今の仮表示');
+      return (text === '最初' ? first : second).promise;
+    },
+    onCommitted(text, reaction, speech) { played.push({ text, reaction, speech }); },
+  });
+  try {
+    session.send('最初');
+    await flush();
+    assert.equal(session.snapshot().partial, '古い仮表示');
+    assert.equal(session.snapshot().messages.length, 1);
+    assert.deepEqual(played, []);
+    const stalePreview = preview;
+    session.cancel();
+    stalePreview('古い残り'); first.resolve('古い確定');
+    await flush();
+    assert.equal(session.snapshot().partial, null);
+    assert.deepEqual(played, []);
+    session.send('次');
+    await flush();
+    assert.equal(session.snapshot().partial, '今の仮表示');
+    second.resolve({ text: '現在の確定', speech: { gapMs: 180, speedPercent: 92 } });
+    await flush();
+    assert.equal(session.snapshot().partial, null);
+    assert.deepEqual(played, [{ text: '現在の確定', reaction: null, speech: { gapMs: 180, speedPercent: 92 } }]);
+    assert.deepEqual(session.snapshot().messages.map(message => message.text), ['最初', '次', '現在の確定']);
+  } finally { session.dispose(); }
+});
+
+test('a preflight error never preserves provisional bits and distinguishes unsent work', async () => {
+  const session = createDialogueSession({
+    provider: 'adaptive-core',
+    async reply() { throw new DialogueReplyError('core-reconnect', 'not-sent'); },
+  });
+  try {
+    session.send('確認');
+    await flush();
+    assert.equal(session.snapshot().delivery, 'not-sent');
+    assert.equal(session.snapshot().partial, null);
+    assert.equal(session.snapshot().status, 'error');
+    session.clear();
+    assert.equal(session.snapshot().delivery, null);
   } finally { session.dispose(); }
 });
 

@@ -79,7 +79,7 @@ async function boundedBytes(response, maximum, signal, aborted) {
   }
 }
 
-function validatedQuery(value) {
+function validatedQuery(value, speedPercent = 100) {
   if (!record(value) || !Array.isArray(value.accent_phrases) || value.accent_phrases.length > VOICEVOX_SPEECH.maxMoras ||
       !finite(value.prePhonemeLength, 5) || !finite(value.postPhonemeLength, 5)) throw invalid();
   let count = 0;
@@ -106,7 +106,8 @@ function validatedQuery(value) {
   // Pause controls are normalized; no upstream URL, metadata or extension is forwarded.
   const query = {
     accent_phrases: phrases,
-    speedScale: VOICEVOX_SPEECH.speedScale, pitchScale: VOICEVOX_SPEECH.pitchScale,
+    speedScale: Math.round(VOICEVOX_SPEECH.speedScale * speedPercent * 100) / 10000,
+    pitchScale: VOICEVOX_SPEECH.pitchScale,
     intonationScale: VOICEVOX_SPEECH.intonationScale, volumeScale: 1,
     prePhonemeLength: value.prePhonemeLength, postPhonemeLength: value.postPhonemeLength,
     pauseLength: null, pauseLengthScale: 1,
@@ -128,13 +129,14 @@ function validatedQuery(value) {
   return { query, cues, duration };
 }
 
-function wavDuration(bytes) {
+function wavPCM(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const fourcc = offset => String.fromCharCode(...bytes.subarray(offset, offset + 4));
   if (bytes.byteLength < 44 || fourcc(0) !== 'RIFF' || fourcc(8) !== 'WAVE' || view.getUint32(4, true) + 8 !== bytes.byteLength) throw invalid();
   let offset = 12;
   let format = false;
   let dataBytes = 0;
+  let dataStart = 0;
   let chunks = 0;
   while (offset < bytes.byteLength) {
     if (++chunks > 256 || offset + 8 > bytes.byteLength) throw invalid();
@@ -153,84 +155,181 @@ function wavDuration(bytes) {
     } else if (kind === 'data') {
       if (!format || dataBytes !== 0 || size === 0 || size % 2 !== 0) throw invalid();
       dataBytes = size;
+      dataStart = start;
     }
     offset = paddedEnd;
   }
   const duration = dataBytes / 48000;
   if (!format || duration <= 0 || duration > VOICEVOX_SPEECH.maxDurationSeconds) throw invalid();
-  return duration;
+  return { duration, pcm: bytes.subarray(dataStart, dataStart + dataBytes) };
 }
+
+// Only explicit closed sentences, never inferred token spans. Leave code and
+// longer replies on the original one-synthesis path rather than breaking text.
+function speechSegments(text, gapMs, pipeline) {
+  if ((!pipeline && gapMs === 0) || text.includes('```') || (pipeline && /`|https?:\/\//iu.test(text))) return [text];
+  const parts = [...new Intl.Segmenter('ja', { granularity: 'sentence' }).segment(text)]
+    .map(part => part.segment.trim()).filter(Boolean);
+  if (parts.length < 2 || parts.length > 4 || !(pipeline ? parts : parts.slice(0, -1))
+    .every(part => /[。！？!?][」』）】"”]*$/u.test(part))) return [text];
+  // Japanese sentence segmentation can break after punctuation inside a quote
+  // or parenthesis, even before the rest of the main clause. Keep these intact.
+  if (pipeline && (!parts.every(balancedSpeechPunctuation) || parts.slice(0, -1).some(part => /[」』）】"”]$/u.test(part)))) return [text];
+  return parts;
+}
+
+const speechPunctuation = new Map([['「', '」'], ['『', '』'], ['（', '）'], ['(', ')'], ['【', '】'], ['［', '］'], ['[', ']'], ['“', '”'], ['《', '》'], ['〈', '〉']]);
+const closingSpeechPunctuation = new Set(speechPunctuation.values());
+function balancedSpeechPunctuation(text) {
+  const stack = [];
+  for (const char of text) {
+    if (char === '"') { if (stack.at(-1) === char) stack.pop(); else stack.push(char); }
+    else if (speechPunctuation.has(char)) stack.push(speechPunctuation.get(char));
+    else if (closingSpeechPunctuation.has(char) && stack.pop() !== char) return false;
+  }
+  return stack.length === 0;
+}
+
+function joinSpeech(segments, gapMs) {
+  if (segments.length === 1) return { audio: segments[0].audio, duration: segments[0].duration, cues: segments[0].cues };
+  const bytesPerSecond = VOICEVOX_SPEECH.outputSamplingRate * 2;
+  const gap = gapMs * bytesPerSecond / 1000;
+  const payloadSize = segments.reduce((total, segment) => total + segment.pcm.byteLength, 0) + gap * (segments.length - 1);
+  const duration = payloadSize / bytesPerSecond;
+  if (duration > VOICEVOX_SPEECH.maxDurationSeconds || payloadSize + 44 > VOICEVOX_SPEECH.maxAudioBytes) throw invalid();
+  const output = new Uint8Array(44 + payloadSize);
+  const header = new DataView(output.buffer);
+  const writeTag = (offset, tag) => output.set([...tag].map(letter => letter.charCodeAt(0)), offset);
+  writeTag(0, 'RIFF'); header.setUint32(4, output.byteLength - 8, true); writeTag(8, 'WAVE');
+  writeTag(12, 'fmt '); header.setUint32(16, 16, true); header.setUint16(20, 1, true); header.setUint16(22, 1, true);
+  header.setUint32(24, VOICEVOX_SPEECH.outputSamplingRate, true); header.setUint32(28, bytesPerSecond, true);
+  header.setUint16(32, 2, true); header.setUint16(34, 16, true);
+  writeTag(36, 'data'); header.setUint32(40, payloadSize, true);
+  let offset = 44;
+  const cues = segments.flatMap(segment => {
+    const start = (offset - 44) / bytesPerSecond;
+    output.set(segment.pcm, offset);
+    offset += segment.pcm.byteLength + gap;
+    return segment.cues.map(cue => ({ start: start + cue.start, end: start + cue.end, vowel: cue.vowel }));
+  });
+  return { audio: output.buffer, duration, cues };
+}
+
+/** @typedef {{signal?: AbortSignal, guidance?: import('./adaptive-core.mjs').SpeechGuidance | null, onTiming?:(phase:string, segment:number)=>void}} SpeechContext */
 
 /** Main-process only; constructing this adapter performs no discovery or startup. */
 export function createVoicevoxSpeech({ fetchImpl = globalThis.fetch, timeoutMs = VOICEVOX_SPEECH.timeoutMs } = {}) {
   const deadline = Number.isInteger(timeoutMs) && timeoutMs >= 1 && timeoutMs <= VOICEVOX_SPEECH.timeoutMs ? timeoutMs : VOICEVOX_SPEECH.timeoutMs;
-  return Object.freeze({
-    /**
-     * @param {string} text
-     * @param {{signal?: AbortSignal}} [context]
-     * @returns {Promise<{audio: ArrayBuffer, cues: {start: number, end: number, vowel: 'aa' | 'ih' | 'ou' | 'ee' | 'oh'}[], duration: number}>}
-     */
-    async synthesize(text, { signal } = {}) {
-      if (typeof text !== 'string' || !text.trim() || text.length > VOICEVOX_SPEECH.maxTextCharacters) throw new VoicevoxSpeechError('invalid-text');
-      if (signal?.aborted) throw abortError();
-      const controller = new AbortController();
-      let timedOut = false;
-      let rejectAbort;
-      const aborted = new Promise((resolve, reject) => { rejectAbort = reject; });
-      const onInternalAbort = () => rejectAbort(abortError());
-      controller.signal.addEventListener('abort', onInternalAbort, { once: true });
-      const onAbort = () => controller.abort();
-      signal?.addEventListener('abort', onAbort, { once: true });
-      const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, deadline);
-      async function request(url, body, maximum) {
-        let response;
-        try {
-          if (controller.signal.aborted) throw abortError();
-          const pending = Promise.resolve().then(() => {
-            if (controller.signal.aborted) throw abortError();
-            return fetchImpl(url, {
-              method: 'POST', redirect: 'error', signal: controller.signal,
-              ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body }),
-            });
-          }).then(value => {
-            if (controller.signal.aborted) { discardBody(value?.body); throw abortError(); }
-            return value;
-          });
-          response = await Promise.race([pending, aborted]);
-          if (!response.ok || response.redirected) throw new VoicevoxSpeechError(response.status >= 500 ? 'unavailable' : 'invalid-response');
-          return await boundedBytes(response, maximum, controller.signal, aborted);
-        } finally { discardBody(response?.body); }
-      }
+  /** @param {string} text @param {SpeechContext} context @param {boolean} pipeline */
+  async function* render(text, { signal, guidance, onTiming }, pipeline) {
+    if (typeof text !== 'string' || !text.trim() || text.length > VOICEVOX_SPEECH.maxTextCharacters) throw new VoicevoxSpeechError('invalid-text');
+    if (signal?.aborted) throw abortError();
+    const controller = new AbortController();
+    let timedOut = false;
+    let rejectAbort;
+    const aborted = new Promise((resolve, reject) => { rejectAbort = reject; });
+    // A paused iterator has no pending reader when the caller cancels.
+    void aborted.catch(() => {});
+    const onInternalAbort = () => rejectAbort(abortError());
+    controller.signal.addEventListener('abort', onInternalAbort, { once: true });
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    let timeout;
+    let remaining = deadline;
+    const mark = (phase, index) => { try { onTiming?.(phase, index); } catch { /* Diagnostics must not alter speech. */ } };
+    async function request(url, body, maximum) {
+      let response;
       try {
-        const queryURL = new URL('/audio_query', VOICEVOX_SPEECH.endpoint);
-        queryURL.searchParams.set('speaker', String(VOICEVOX_SPEECH.speaker));
-        queryURL.searchParams.set('text', text.trim());
-        const bytes = await request(queryURL.href, undefined, VOICEVOX_SPEECH.maxQueryBytes);
-        let value;
-        try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
-        catch { throw invalid(); }
-        const timing = validatedQuery(value);
-        // Disable the engine's extra question-ending mora, absent from audio_query.
-        const synthesisURL = `${VOICEVOX_SPEECH.endpoint}/synthesis?speaker=${VOICEVOX_SPEECH.speaker}&enable_interrogative_upspeak=false`;
-        const audio = await request(synthesisURL, JSON.stringify(timing.query), VOICEVOX_SPEECH.maxAudioBytes);
-        const duration = wavDuration(audio);
         if (controller.signal.aborted) throw abortError();
-        const scale = duration / timing.duration;
-        return {
-          audio: audio.buffer,
-          cues: timing.cues.map(cue => ({ start: cue.start * scale, end: Math.min(duration, cue.end * scale), vowel: cue.vowel })),
-          duration,
-        };
-      } catch (error) {
-        if (signal?.aborted) throw abortError();
-        if (timedOut) throw new VoicevoxSpeechError('timeout');
-        if (error instanceof VoicevoxSpeechError) throw error;
-        throw new VoicevoxSpeechError('unavailable');
-      } finally {
+        const pending = Promise.resolve().then(() => {
+          if (controller.signal.aborted) throw abortError();
+          return fetchImpl(url, {
+            method: 'POST', redirect: 'error', signal: controller.signal,
+            ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body }),
+          });
+        }).then(value => {
+          if (controller.signal.aborted) { discardBody(value?.body); throw abortError(); }
+          return value;
+        });
+        response = await Promise.race([pending, aborted]);
+        if (!response.ok || response.redirected) throw new VoicevoxSpeechError(response.status >= 500 ? 'unavailable' : 'invalid-response');
+        return await boundedBytes(response, maximum, controller.signal, aborted);
+      } finally { discardBody(response?.body); }
+    }
+    const gapMs = guidance?.gapMs === 180 || guidance?.gapMs === 360 ? guidance.gapMs : 0;
+    const speed = guidance?.speedPercent === 92 || guidance?.speedPercent === 108 ? guidance.speedPercent : 100;
+    async function oneSegment(line, index, remainingMoras) {
+      const queryURL = new URL('/audio_query', VOICEVOX_SPEECH.endpoint);
+      queryURL.searchParams.set('speaker', String(VOICEVOX_SPEECH.speaker));
+      queryURL.searchParams.set('text', line);
+      mark('audio_query_start', index);
+      const bytes = await request(queryURL.href, undefined, VOICEVOX_SPEECH.maxQueryBytes);
+      let value;
+      try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
+      catch { throw invalid(); }
+      const timing = validatedQuery(value, speed);
+      const moras = timing.query.accent_phrases.reduce((sum, phrase) => sum + phrase.moras.length + Number(!!phrase.pause_mora), 0);
+      if (moras > remainingMoras) throw invalid();
+      mark('audio_query_validated', index);
+      // Disable the engine's extra question-ending mora, absent from audio_query.
+      const synthesisURL = `${VOICEVOX_SPEECH.endpoint}/synthesis?speaker=${VOICEVOX_SPEECH.speaker}&enable_interrogative_upspeak=false`;
+      mark('synthesis_start', index);
+      const audio = await request(synthesisURL, JSON.stringify(timing.query), VOICEVOX_SPEECH.maxAudioBytes);
+      mark('wav_received', index);
+      const { duration, pcm } = wavPCM(audio);
+      if (controller.signal.aborted) throw abortError();
+      const scale = duration / timing.duration;
+      mark('wav_validated', index);
+      return {
+        audio: audio.buffer, pcm,
+        cues: timing.cues.map(cue => ({ start: cue.start * scale, end: Math.min(duration, cue.end * scale), vowel: cue.vowel })),
+        duration, moras,
+      };
+    }
+    try {
+      const parts = speechSegments(text.trim(), gapMs, pipeline);
+      mark('segments_planned', parts.length);
+      let bytes = 0, duration = 0, moras = 0;
+      for (let index = 0; index < parts.length; index += 1) {
+        if (controller.signal.aborted) throw abortError();
+        if (remaining <= 0) throw new VoicevoxSpeechError('timeout');
+        const start = performance.now();
+        timeout = setTimeout(() => { timedOut = true; controller.abort(); }, remaining);
+        const segment = await oneSegment(parts[index], index, VOICEVOX_SPEECH.maxMoras - moras);
         clearTimeout(timeout);
-        signal?.removeEventListener('abort', onAbort);
-        controller.signal.removeEventListener('abort', onInternalAbort);
-        controller.abort();
+        // Count active synthesis only; the consumer may pause pulling while speech plays.
+        remaining -= performance.now() - start;
+        if (remaining <= 0) throw new VoicevoxSpeechError('timeout');
+        bytes += segment.audio.byteLength;
+        duration += segment.duration + (index > 0 ? gapMs / 1000 : 0);
+        moras += segment.moras;
+        if (bytes > VOICEVOX_SPEECH.maxAudioBytes || duration > VOICEVOX_SPEECH.maxDurationSeconds) throw invalid();
+        yield { ...segment, hasNext: index + 1 < parts.length, gapMs: index === 0 ? 0 : gapMs };
+      }
+    } catch (error) {
+      if (signal?.aborted) throw abortError();
+      if (timedOut) throw new VoicevoxSpeechError('timeout');
+      if (error instanceof VoicevoxSpeechError) throw error;
+      throw new VoicevoxSpeechError('unavailable');
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', onAbort);
+      controller.signal.removeEventListener('abort', onInternalAbort);
+      controller.abort();
+    }
+  }
+  return Object.freeze({
+    /** @param {string} text @param {SpeechContext} [context] */
+    async synthesize(text, context = {}) {
+      const parts = [];
+      for await (const segment of render(text, context, false)) parts.push(segment);
+      const gapMs = context.guidance?.gapMs === 180 || context.guidance?.gapMs === 360 ? context.guidance.gapMs : 0;
+      return joinSpeech(parts, gapMs);
+    },
+    /** @param {string} text @param {SpeechContext} [context] */
+    async *stream(text, context = {}) {
+      for await (const { audio, cues, duration, hasNext, gapMs } of render(text, context, true)) {
+        yield { audio, cues, duration, hasNext, gapMs };
       }
     },
   });
