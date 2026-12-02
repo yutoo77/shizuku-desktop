@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="620" viewBox="0 0 1120 620" role="img" aria-labelledby="title description">
+  <title id="title">Shizuku Desktopの構成</title>
+  <desc id="description">Electronのアバター、会話、設定が、発信元と値を検証するプロセス間通信でメイン処理に接続します。メイン処理は同じPCのAdaptive Personal AI Coreと連携し、VOICEVOXへ確定した返答を渡します。Win32補助は選んだ窓の位置、表示状態、重なりを確認します。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 8 4 L 0 8 z" fill="#55769B"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1120" height="620" rx="24" fill="#F6F9FD"/>
+  <g font-family="system-ui, Yu Gothic UI, Meiryo, sans-serif">
+    <text x="39" y="52" font-size="30" font-weight="700" fill="#203047">Shizuku Desktopの構成</text>
+    <text x="40" y="81" font-size="17" fill="#455875">デスクトップでの表示・操作と、Personal AI Coreとの接続</text>
+    <rect x="25" y="105" width="1070" height="490" rx="18" fill="#ECF3FB" stroke="#C9D8E9"/>
+    <text x="45" y="133" font-size="17" font-weight="650" fill="#324A66">同じWindows PC</text>
+    <rect x="45" y="150" width="638" height="418" rx="14" fill="#FCFDFF" stroke="#C8D8E8"/>
+    <text x="64" y="180" font-size="18" font-weight="650" fill="#3A5677">Shizuku Desktop · Electron</text>
+    <g fill="none" stroke="#55769B" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 293 237 H 320 Q 330 237 330 247 V 270 Q 330 280 340 280 H 351" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+      <path d="M 293 348 H 351" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+      <path d="M 293 459 H 320 Q 330 459 330 449 V 426 Q 330 416 340 416 H 351" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+      <path d="M 652 280 H 684 Q 696 280 696 268 V 234 Q 696 223 707 223 H 723" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+      <path d="M 652 348 H 706 Q 716 348 716 358 H 724" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+      <path d="M 652 416 H 686 Q 698 416 698 428 V 498 Q 698 508 708 508 H 724" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+    </g>
+    <g fill="#FBFDFF" stroke="#C8D8E8">
+      <rect x="64" y="202" width="228" height="82" rx="10"/>
+      <rect x="64" y="307" width="228" height="82" rx="10"/>
+      <rect x="64" y="418" width="228" height="82" rx="10"/>
+      <rect x="725" y="152" width="346" height="150" rx="12"/>
+      <rect x="725" y="330" width="346" height="93" rx="12"/>
+      <rect x="725" y="449" width="346" height="101" rx="12"/>
+    </g>
+    <rect x="354" y="231" width="296" height="218" rx="13" fill="#DEEBF9" stroke="#AAC4E0"/>
+    <g fill="#203047" font-size="21" font-weight="680">
+      <text x="81" y="234">透過アバター</text>
+      <text x="81" y="340">会話窓</text>
+      <text x="81" y="452">しずくの設定</text>
+      <text x="375" y="272">Electronのメイン処理</text>
+      <text x="746" y="189">Adaptive Personal AI Core</text>
+      <text x="746" y="366">ローカルVOICEVOX</text>
+      <text x="746" y="487">Win32補助</text>
+    </g>
+    <g fill="#455875" font-size="16">
+      <text x="81" y="261">Three.js / VRM · 視線と仕草</text>
+      <text x="81" y="367">小型・長文 · Web Audio</text>
+      <text x="81" y="479">姿勢・居場所・モデル</text>
+      <text x="375" y="307">検証付きIPC</text>
+      <text x="375" y="343">窓の表示・位置・終了</text>
+      <text x="375" y="374">選んだVRMの取り込み</text>
+      <text x="375" y="405">会話の仲介・音声の停止</text>
+      <text x="746" y="223">Desktop専用認証 · 返答と発話許可</text>
+      <text x="746" y="249">人格・承認済みの記憶・接し方</text>
+      <text x="746" y="276">Adaptive Webも同じCoreに接続</text>
+      <text x="746" y="393">確定した返答を音声データに変換</text>
+      <text x="746" y="519">選んだ窓の位置・表示・重なりを確認</text>
+    </g>
+  </g>
+</svg>

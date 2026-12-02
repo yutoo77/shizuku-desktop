@@ -14,6 +14,7 @@ import { DialogueWindowController, type DialogueConnection, type SpeechSynthesiz
 import { createOpenAIConnection } from './openai-reply.mjs';
 import { createAdaptiveCore } from './adaptive-core.mjs';
 import { createVoicevoxSpeech } from './voicevox-speech.mjs';
+import { projectPointerGaze, type PointerGaze } from './pointer-gaze';
 
 // A user-owned key is captured only by the main-process adapter. Do not pass it
 // to renderer/native children or persist it. Test launches cannot use this key.
@@ -80,6 +81,7 @@ let savedBounds: Rectangle | undefined;
 let loadError = '';
 let modelLoaded = false;
 let contextRecovering = false;
+let avatarResponsive = true;
 let visible = true;
 let shortcuts = true;
 let metricsTimer: NodeJS.Timeout | undefined;
@@ -106,6 +108,22 @@ let moveStart: { bounds: Rectangle; cursor: { x: number; y: number } } | null = 
 let pointerPlacement: { bounds: Rectangle; cursor: { x: number; y: number }; deadline: number } | null = null;
 let pointerTimer: NodeJS.Timeout | undefined;
 let placementEscape = false;
+let gazeEnabled = true;
+let gazeTimer: NodeJS.Timeout | undefined;
+let gazeTarget: PointerGaze | null = null;
+let touchRevision = 0;
+let touchAccepted = 0;
+type Pointer = { x: number; y: number };
+type Touch = {
+  revision: number; kind: 'once' | 'direct'; deadline: number; shape: Rectangle[]; bounds: Rectangle;
+  timer: NodeJS.Timeout; drag: { origin: Rectangle; cursor: Pointer } | null;
+};
+let touch: Touch | null = null;
+let directEnabled = false;
+let directAttemptPoint: Pointer | null = null;
+let directCooldownUntil = 0;
+let avatarMenu: Menu | null = null;
+const TOUCH_MS = 8_000;
 const restReasons = new Set<'suspend' | 'lock'>();
 let restSnapshot: { visible: boolean; controlsVisible: boolean; following: boolean } | null = null;
 const systemResting = () => restReasons.size > 0;
@@ -149,12 +167,13 @@ function endSystemRest(reason: 'suspend' | 'lock') {
 function avatarBounds(win: BrowserWindow): Rectangle {
   return { ...(pendingAvatarBounds ?? win.getBounds()) };
 }
-function placeAvatar(bounds: Rectangle) {
+function placeAvatar(bounds: Rectangle, directDrag = false) {
   if (quitting || !avatar || avatar.isDestroyed()) return;
   const win = avatar;
   const target = clampBounds({ ...bounds, ...avatarSize(scale, area()) }, area());
   const current = avatarBounds(win);
   if (current.x === target.x && current.y === target.y && current.width === target.width && current.height === target.height) return;
+  if (!directDrag) finishTouch();
   const generation = ++avatarPlacementGeneration;
   pendingAvatarBounds = target;
   const verify = (retriesRemaining: number) => setImmediate(() => {
@@ -195,7 +214,12 @@ function setVisible(next: boolean) {
 function applyVisibility(next: boolean) {
   if (quitting || !avatar || avatar.isDestroyed()) return;
   next = next && !systemResting();
-  if (!next) { cancelSeat(); setMoveMode(false); }
+  if (!next) {
+    closeAvatarMenu();
+    finishTouch();
+    if (visible && dialogue?.window()) dialogue.clearPresentation();
+    cancelSeat(); setMoveMode(false);
+  }
   visible = next;
   if (next) {
     placeAvatar(avatarBounds(avatar));
@@ -206,6 +230,7 @@ function applyVisibility(next: boolean) {
 }
 function reset() {
   if (quitting || systemResting()) return;
+  dialogue?.clearPresentation();
   stopFollowing(false);
   cancelSeat();
   setMoveMode(false);
@@ -222,12 +247,13 @@ function callAvatar() {
   if (!modelLoaded) { openControls(); return; }
   setMoveMode(false);
   if (!visible) setVisible(true);
-  avatar.webContents.send('avatar:called', Date.now() + 1000);
-  dialogue?.open();
+  openAvatarDialogue();
+  avatar.webContents.send('avatar:called', Date.now() + 1000, dialogue?.facingFromAvatar());
 }
 function setScale(value: unknown) {
   if (typeof value !== 'number' || ![80, 100, 120].includes(value)) throw new Error('Unknown size');
   if (quitting || systemResting() || !avatar || avatar.isDestroyed() || value === scale) return;
+  dialogue?.clearPresentation();
   stopFollowing(false);
   cancelSeat();
   setMoveMode(false);
@@ -240,9 +266,11 @@ function setScale(value: unknown) {
 function setPosture(value: unknown, keepFollowing = false) {
   if (value !== 'standing' && value !== 'sitting') throw new Error('Unknown posture');
   if (quitting || systemResting() || !avatar || avatar.isDestroyed() || value === posture) return;
+  finishTouch();
   if (!keepFollowing) stopFollowing(false);
   cancelSeat();
   setMoveMode(false);
+  dialogue?.clearPresentation();
   posture = value;
   avatar.webContents.send('avatar:posture', posture);
   saveSoon();
@@ -251,7 +279,9 @@ function setPosture(value: unknown, keepFollowing = false) {
 function setPresence(nextFacing: unknown, nextQuiet: unknown) {
   if ((nextFacing !== 'left' && nextFacing !== 'right') || typeof nextQuiet !== 'boolean') throw new Error('Unknown presence');
   if (quitting || systemResting() || !avatar || avatar.isDestroyed() || (nextFacing === facing && nextQuiet === quiet)) return;
+  finishTouch();
   cancelWindowSelection('');
+  if (nextFacing !== facing) dialogue?.clearPresentation();
   if (nextFacing !== facing || (following && !following.anchor)) stopFollowing(false);
   cancelSeat();
   setMoveMode(false);
@@ -263,6 +293,7 @@ function setPresence(nextFacing: unknown, nextQuiet: unknown) {
 function setTextureQuality(value: unknown) {
   if (value !== 'original' && value !== 'compact') throw new Error('Unknown texture quality');
   if (quitting || systemResting() || choosing || !avatar || avatar.isDestroyed() || value === textureQuality) return;
+  finishTouch();
   cancelStartupRecovery();
   dialogue?.stopVoice();
   cancelWindowSelection('');
@@ -288,10 +319,12 @@ function cancelSeat() {
   if (avatar && !avatar.isDestroyed()) avatar.webContents.send('avatar:seat-request', null);
 }
 function seatAtPoint(point: { x: number; y: number }) {
+  finishTouch();
   if (systemResting()) return;
   stopFollowing(false);
   cancelSeat();
   if (quitting || !modelLoaded || contextRecovering || !avatar || avatar.isDestroyed()) { updateMenu(); return; }
+  dialogue?.clearPresentation();
   setMoveMode(false);
   setPosture('sitting');
   setVisible(true);
@@ -307,6 +340,7 @@ function seatAtPoint(point: { x: number; y: number }) {
 }
 function scheduleSeat() {
   if (systemResting()) return;
+  finishTouch();
   stopFollowing(false);
   if (seatCountdown || pendingSeat) { cancelSeat(); updateMenu(); return; }
   if (quitting || !modelLoaded || contextRecovering) return;
@@ -330,6 +364,7 @@ function saveFavorite() {
 }
 function restoreFavorite() {
   if (quitting || systemResting() || !favorite || !avatar || avatar.isDestroyed()) return;
+  dialogue?.clearPresentation();
   stopFollowing(false); cancelSeat(); setMoveMode(false);
   const spot = normalizeFavorite(favorite, area());
   if (!spot) return;
@@ -337,8 +372,9 @@ function restoreFavorite() {
   placeAvatar(spot.bounds); setVisible(true);
   placementMessage = ''; saveSoon(); updateMenu();
 }
-function stopFollowing(recover: boolean) {
+function stopFollowing(recover: boolean, directDrag = false) {
   if (!following && !followCountdown) return;
+  if (!directDrag) finishTouch();
   const attached = !!following;
   following = null;
   if (attached && avatar && !avatar.isDestroyed()) avatar.setAlwaysOnTop(true, 'pop-up-menu');
@@ -371,6 +407,8 @@ function startFollowing(fixture?: FixtureWindow) {
   updateMenu();
 }
 function prepareFollowing(id: number) {
+  finishTouch();
+  dialogue?.clearPresentation();
   following = { id, window: null, anchor: null, state: 'preparing', layerAttempts: 0 };
   seatTimer = setTimeout(() => {
     if (following?.id === id && !following.anchor) { stopFollowing(true); placementMessage = '座る位置を確認できませんでした。'; updateMenu(); }
@@ -379,6 +417,7 @@ function prepareFollowing(id: number) {
 function scheduleFollowing(fixture?: FixtureWindow) {
   if (systemResting()) return;
   if (fixture && process.env.SHIZUKU_TEST !== '1') return;
+  finishTouch();
   if (following || followCountdown) { stopFollowing(true); return; }
   if (quitting || !modelLoaded || contextRecovering || !tracker?.ready) return;
   cancelSeat(); setMoveMode(false);
@@ -512,6 +551,8 @@ function togglePointerPlacement() {
   if (systemResting()) return;
   if (pointerPlacement) { tickPointerPlacement(); finishPointerPlacement(true, 'この位置に置きました。'); return; }
   if (quitting || !modelLoaded || contextRecovering || !avatar || avatar.isDestroyed()) return;
+  finishTouch();
+  dialogue?.clearPresentation();
   stopFollowing(false); cancelSeat(); setMoveMode(false);
   if (!visible) applyVisibility(true);
   pointerPlacement = { bounds: avatarBounds(avatar), cursor: screen.getCursorScreenPoint(), deadline: performance.now() + 30_000 };
@@ -527,11 +568,13 @@ function setMoveMode(next: boolean) {
   if (next && systemResting()) return;
   finishPointerPlacement(false);
   if (quitting || !avatar || avatar.isDestroyed()) return;
+  if (next) finishTouch();
   if (next) { stopFollowing(false); cancelSeat(); }
   if (next && contextRecovering) return;
   if (next && !modelLoaded) { openControls(); return; }
   if (next && !visible) setVisible(true);
   if (moveMode === next) return;
+  if (next) dialogue?.clearPresentation();
   moveMode = next;
   moveRevision++;
   moveShape = [];
@@ -567,6 +610,175 @@ function movePointer(revision: unknown, kind: unknown, point?: unknown) {
   if (kind === 'end') { setMoveMode(false); return; }
   renewMoveTimeout();
 }
+
+function canInteract(win: BrowserWindow | null): win is BrowserWindow {
+  return process.platform === 'win32' && !!win && !win.isDestroyed() && win.isVisible()
+    && visible && modelLoaded && avatarResponsive && !contextRecovering && !quiet && !quitting && !systemResting()
+    && !choosing && !moveMode && !pointerPlacement && !seatCountdown && !pendingSeat && !windowSelection
+    && (!following || following.state === 'following') && !dialogue?.window();
+}
+
+function setGazeTarget(target: PointerGaze | null) {
+  if (gazeTarget?.x === target?.x && gazeTarget?.y === target?.y) return;
+  gazeTarget = target;
+  if (avatar && !avatar.isDestroyed()) avatar.webContents.send('avatar:pointer-gaze', target);
+}
+
+function stopPointerGaze() {
+  clearInterval(gazeTimer);
+  gazeTimer = undefined;
+  setGazeTarget(null);
+}
+
+function nearDirectBounds(point: Pointer, bounds: Rectangle): boolean {
+  const margin = 18;
+  return point.x >= bounds.x - margin && point.x < bounds.x + bounds.width + margin
+    && point.y >= bounds.y - margin && point.y < bounds.y + bounds.height + margin;
+}
+
+function canDirectInteract(win: BrowserWindow) {
+  return directEnabled && !avatarMenu && !controls?.isVisible() && !win.isFocusable()
+    // Shape matching across mixed native DPI is intentionally left to the existing
+    // explicit operation until it has been exercised with real scaled input.
+    && screen.getDisplayMatching(win.getBounds()).scaleFactor === 1;
+}
+
+function syncPointerGaze() {
+  if ((!gazeEnabled && !directEnabled) || touch?.kind === 'once' || avatarMenu || !canInteract(avatar)) {
+    stopPointerGaze();
+    directAttemptPoint = null;
+    return;
+  }
+  if (gazeTimer) return;
+  gazeTimer = setInterval(() => {
+    if ((!gazeEnabled && !directEnabled) || touch?.kind === 'once' || avatarMenu || !canInteract(avatar)) {
+      syncPointerGaze();
+      return;
+    }
+    // Borrow only a cursor position. Forwarding ignored events installs a
+    // low-level mouse hook on Windows. Here no input events are intercepted.
+    const win = avatar, bounds = win.getContentBounds();
+    const point = screen.getCursorScreenPoint();
+    if (touch?.kind === 'direct') {
+      setGazeTarget(null);
+      if (!canDirectInteract(win) || (!touch.drag && !nearDirectBounds(point, bounds))) {
+        directAttemptPoint = null;
+        finishTouch();
+      }
+      return;
+    }
+    setGazeTarget(gazeEnabled ? projectPointerGaze(point, bounds, posture === 'sitting') : null);
+    if (!nearDirectBounds(point, bounds) || !canDirectInteract(win)) { directAttemptPoint = null; return; }
+    if (pendingAvatarBounds || performance.now() < directCooldownUntil) return;
+    if (directAttemptPoint && directAttemptPoint.x === point.x && directAttemptPoint.y === point.y) return;
+    directAttemptPoint = point;
+    // A lost context or a dialogue reaction can reject the renderer's snapshot.
+    // Bound retries even while a pointer keeps moving near that window.
+    directCooldownUntil = performance.now() + 500;
+    armTouch(win, 'direct');
+  }, 83);
+}
+
+function openAvatarDialogue() {
+  finishTouch();
+  const previous = dialogue?.window();
+  dialogue?.open();
+  const win = dialogue?.window();
+  if (win && win !== previous) win.once('closed', updateMenu);
+  updateMenu();
+}
+
+function toggleTouch() {
+  if (touch) { finishTouch(); return; }
+  const win = avatar;
+  if (!canInteract(win) || avatarMenu || pendingAvatarBounds || win.isFocusable()) return;
+  armTouch(win, 'once');
+}
+
+function armTouch(win: BrowserWindow, kind: Touch['kind']) {
+  const revision = ++touchRevision;
+  const bounds = win.getContentBounds();
+  const timer = setTimeout(() => { if (touch?.revision === revision) finishTouch(); }, TOUCH_MS);
+  touch = { revision, kind, bounds, timer, deadline: performance.now() + TOUCH_MS, shape: [], drag: null };
+  setGazeTarget(null);
+  win.webContents.send('avatar:touch-mode', { active: true, revision, direct: kind === 'direct' });
+  updateMenu();
+}
+
+function finishTouch(react = false) {
+  const current = touch;
+  if (!current) return;
+  touch = null;
+  clearTimeout(current.timer);
+  if (current.drag) saveSoon();
+  if (react) directCooldownUntil = performance.now() + 1250;
+  if (avatar && !avatar.isDestroyed()) {
+    // Restore pass-through before clearing the shape, since [] is rectangular.
+    avatar.setIgnoreMouseEvents(true);
+    avatar.setShape([]);
+    avatar.webContents.send('avatar:touch-mode', { active: false, revision: current.revision, react });
+  }
+  updateMenu();
+}
+
+function currentTouch(revision: unknown) {
+  if (!touch || revision !== touch.revision) return null;
+  if (!canInteract(avatar) || (!touch.drag && pendingAvatarBounds) || avatarMenu
+    || (touch.kind === 'direct' && !canDirectInteract(avatar)) || performance.now() >= touch.deadline) {
+    finishTouch();
+    return null;
+  }
+  const actual = avatar.getContentBounds();
+  if ((!touch.drag && (actual.x !== touch.bounds.x || actual.y !== touch.bounds.y))
+    || actual.width !== touch.bounds.width || actual.height !== touch.bounds.height) {
+    finishTouch();
+    return null;
+  }
+  return { win: avatar, current: touch };
+}
+
+function toggleDirectInteraction() {
+  directEnabled = !directEnabled;
+  directAttemptPoint = directEnabled ? screen.getCursorScreenPoint() : null;
+  if (!directEnabled && touch?.kind === 'direct') finishTouch();
+  updateMenu();
+}
+
+function closeAvatarMenu() {
+  const menu = avatarMenu;
+  avatarMenu = null;
+  menu?.closePopup();
+}
+
+function showAvatarMenu(win: BrowserWindow) {
+  const menu = Menu.buildFromTemplate([
+    { label: '話しかける', click: callAvatar },
+    { label: posture === 'standing' ? '座る' : '立つ', click: () => setPosture(posture === 'standing' ? 'sitting' : 'standing') },
+    { label: '居場所', submenu: [
+      { label: 'ポインターで移動', click: togglePointerPlacement },
+      { label: '座る窓を選ぶ…', enabled: !!tracker?.ready, click: () => openControls() },
+      { label: '画面端に戻す', click: reset },
+    ] },
+    { label: '動きを休める', type: 'checkbox', checked: quiet, click: () => setPresence(facing, !quiet) },
+    { type: 'separator' },
+    { label: '設定…', click: () => openControls() },
+    { label: '隠す', click: () => setVisible(false) },
+  ]);
+  avatarMenu = menu;
+  finishTouch();
+  try {
+    menu.popup({ window: win, callback: () => {
+      if (avatarMenu !== menu) return;
+      avatarMenu = null;
+      directAttemptPoint = screen.getCursorScreenPoint();
+      updateMenu();
+    } });
+  } catch {
+    avatarMenu = null;
+    updateMenu();
+  }
+}
+
 function trusted(event: IpcMainInvokeEvent | IpcMainEvent, owner: BrowserWindow | null, expected: string) {
   return !!owner && !owner.isDestroyed() && event.sender === owner.webContents && event.senderFrame === owner.webContents.mainFrame && event.senderFrame.url === expected;
 }
@@ -586,11 +798,13 @@ function icon() {
   return nativeImage.createFromBitmap(pixels, { width: size, height: size, scaleFactor: 1 });
 }
 function updateMenu() {
+  syncPointerGaze();
   if (controls && !controls.isDestroyed()) controls.webContents.send('controls:changed');
   trayMenu = Menu.buildFromTemplate([
     { label: '月白 しずく', enabled: false },
     ...(loadError ? [{ label: loadError.slice(0, 65), enabled: false }] : []),
     { label: '呼ぶ', enabled: modelLoaded, click: callAvatar },
+    { label: touch ? '触れるのをやめる' : 'しずくに触れる（1回）', enabled: !!touch || canInteract(avatar), click: toggleTouch },
     { label: visible ? '隠す' : '表示する', click: () => setVisible(!visible) },
     { label: pointerPlacement ? 'この位置に置く' : 'ポインターで移動', enabled: modelLoaded, click: togglePointerPlacement },
     { label: '位置を動かす…', click: () => openControls() },
@@ -616,6 +830,9 @@ function updateMenu() {
       { label: '右', type: 'radio', checked: facing === 'right', click: () => setPresence('right', quiet) },
     ] },
     { label: '動きを休める', type: 'checkbox', checked: quiet, click: () => setPresence(facing, !quiet) },
+    { label: 'しずくを直接操作する（試験）', type: 'checkbox', checked: directEnabled, click: toggleDirectInteraction },
+    { label: 'ポインターに視線を向ける', type: 'checkbox', checked: gazeEnabled,
+      click: () => { gazeEnabled = !gazeEnabled; updateMenu(); } },
     { label: '画面端に戻す', click: reset },
     { type: 'separator' as const },
     { label: 'VRMを選ぶ…', click: () => void chooseModel() },
@@ -623,17 +840,19 @@ function updateMenu() {
   ]);
   if (systemResting()) for (const item of trayMenu.items) if (item.label !== '終了') item.enabled = false;
   tray?.setContextMenu(trayMenu);
-  tray?.setToolTip(`月白しずく — ${systemResting() ? 'Windowsの復帰を待っています' : loadError || followMessage() || (pointerPlacement ? 'Mで位置を決定・30秒で取消' : moveMode ? 'つかんで移動できます' : visible ? '表示中' : '非表示')}`);
+  const status = touch?.kind === 'once' ? 'しずくを1回クリック・8秒で終了' : followMessage() || (pointerPlacement ? 'Mで位置を決定・30秒で取消' : moveMode ? 'つかんで移動できます' : visible ? '表示中' : '非表示');
+  tray?.setToolTip(`月白しずく — ${systemResting() ? 'Windowsの復帰を待っています' : loadError || status}`);
 }
 function openControls(activate = true, startupVersion = startupRecoveryVersion) {
   if (quitting || systemResting()) return;
+  finishTouch();
   if (activate) { cancelStartupRecovery(); startupControls = null; }
   if (controls && !controls.isDestroyed()) {
     if (activate) { controls.show(); controls.focus(); }
     return;
   }
   const win = new BrowserWindow({
-    width: 360, height: 600, title: 'しずく', resizable: false,
+    width: 360, height: 600, title: 'しずくの設定', resizable: false,
     show: activate,
     backgroundColor: '#f8fbff', autoHideMenuBar: true, icon: icon(),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, spellcheck: false },
@@ -672,6 +891,7 @@ function openControls(activate = true, startupVersion = startupRecoveryVersion) 
 async function chooseModel() {
   dialogue?.stopVoice();
   if (choosing || quitting || systemResting()) return;
+  finishTouch();
   cancelStartupRecovery();
   if (startupControls && startupControls === controls && !startupControls.isDestroyed()) {
     // Explicit selection now owns this dialog's parent. A delayed automatic
@@ -684,6 +904,7 @@ async function chooseModel() {
   cancelSeat();
   setMoveMode(false);
   choosing = true;
+  updateMenu();
   const revision = ++modelSelectionRevision;
   // Hide/rest can happen while the native dialog or file read is pending.
   // Resuming does not renew that old request, including its error result.
@@ -708,7 +929,7 @@ async function chooseModel() {
     loadError = error instanceof Error ? error.message : 'モデルを読めませんでした。';
     updateMenu();
     openControls();
-  } finally { choosing = false; }
+  } finally { choosing = false; updateMenu(); }
 }
 async function readModel(selected: string): Promise<ArrayBuffer> {
   if (!path.isAbsolute(selected) || path.extname(selected).toLowerCase() !== '.vrm') throw new Error('ローカルのVRMファイルを選んでください。');
@@ -730,6 +951,8 @@ async function action(value: string) {
   else if (value === 'hide') setVisible(false);
   else if (value === 'reset') reset();
   else if (value === 'call') callAvatar();
+  else if (value === 'touch-once') toggleTouch();
+  else if (value === 'direct-interaction') toggleDirectInteraction();
   else if (value === 'choose-model') await chooseModel();
   else if (value === 'move-mode') setMoveMode(!moveMode);
   else if (value === 'pointer-place') togglePointerPlacement();
@@ -753,6 +976,7 @@ async function action(value: string) {
   else if (value === 'restore-favorite') restoreFavorite();
   else if (value === 'quit') app.quit();
   else if (['left', 'right', 'up', 'down'].includes(value) && avatar) {
+    dialogue?.clearPresentation();
     stopFollowing(false);
     cancelSeat();
     setMoveMode(false);
@@ -796,9 +1020,18 @@ async function start() {
   avatar.setAlwaysOnTop(true, 'pop-up-menu');
   avatar.setIgnoreMouseEvents(true);
   secureWindow(avatar);
-  avatar.on('closed', () => { avatarPlacementGeneration++; pendingAvatarBounds = undefined; avatar = null; if (!quitting) app.quit(); });
-  avatar.webContents.on('render-process-gone', () => { dialogue?.stopVoice(); stopFollowing(true); cancelSeat(); setMoveMode(false); modelLoaded = false; contextRecovering = false; loadError = '描画が停止しました。終了して再起動してください。'; updateMenu(); });
-  avatar.webContents.on('unresponsive', () => { dialogue?.stopVoice(); stopFollowing(true); cancelSeat(); setMoveMode(false); updateMenu(); });
+  avatar.on('closed', () => { avatarPlacementGeneration++; pendingAvatarBounds = undefined; avatar = null; closeAvatarMenu(); finishTouch(); stopPointerGaze(); if (!quitting) app.quit(); });
+  avatar.on('resize', () => finishTouch());
+  avatar.on('hide', () => { closeAvatarMenu(); finishTouch(); stopPointerGaze(); });
+  avatar.webContents.on('render-process-gone', () => { modelLoaded = false; finishTouch(); dialogue?.stopVoice(); stopFollowing(true); cancelSeat(); setMoveMode(false); contextRecovering = false; loadError = '描画が停止しました。終了して再起動してください。'; updateMenu(); });
+  const onAvatarUnresponsive = () => {
+    if (!avatarResponsive) return;
+    avatarResponsive = false;
+    finishTouch(); dialogue?.stopVoice(); stopFollowing(true); cancelSeat(); setMoveMode(false); updateMenu();
+  };
+  avatar.on('unresponsive', onAvatarUnresponsive);
+  avatar.webContents.on('unresponsive', onAvatarUnresponsive);
+  avatar.on('responsive', () => { avatarResponsive = true; updateMenu(); });
   ipcMain.on('avatar:seat-anchor', (event, revision, anchor) => {
     if (!trusted(event, avatar, avatarUrl) || !pendingSeat || revision !== pendingSeat.revision || !modelLoaded || !visible || !avatar) return;
     const { point, followId } = pendingSeat;
@@ -828,6 +1061,61 @@ async function start() {
   ipcMain.on('avatar:move-pointer', (event, revision, kind, point) => {
     if (trusted(event, avatar, avatarUrl)) movePointer(revision, kind, point);
   });
+  ipcMain.handle('avatar:touch-shape', (event, revision: unknown, value: unknown) => {
+    if (!trusted(event, avatar, avatarUrl)) throw new Error('Denied sender');
+    const state = currentTouch(revision);
+    if (!state || state.current.shape.length) return false;
+    const { win, current } = state;
+    try {
+      current.shape = validateShape(value, current.bounds.width, current.bounds.height);
+      win.setShape(current.shape);
+      win.setIgnoreMouseEvents(false);
+      return true;
+    } catch { finishTouch(); return false; }
+  });
+  ipcMain.on('avatar:touch-pointer', (event, revision: unknown, point: unknown) => {
+    if (!trusted(event, avatar, avatarUrl)) return;
+    const state = currentTouch(revision);
+    if (!state || state.current.drag || typeof point !== 'object' || !point || !('x' in point) || !('y' in point)
+      || typeof point.x !== 'number' || typeof point.y !== 'number' || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+    if (!containsPoint(state.current.shape, { x: point.x, y: point.y })) return;
+    if (isTestLaunch) touchAccepted++;
+    finishTouch(true);
+  });
+  ipcMain.on('avatar:touch-drag', (event, revision: unknown, kind: unknown, point: unknown) => {
+    if (!trusted(event, avatar, avatarUrl)) return;
+    const state = currentTouch(revision);
+    if (!state || state.current.kind !== 'direct' || !state.current.shape.length) return;
+    if (kind === 'cancel') { finishTouch(); return; }
+    if (kind !== 'start' && kind !== 'move' && kind !== 'end') return;
+    if (typeof point !== 'object' || !point || !('x' in point) || !('y' in point)
+      || typeof point.x !== 'number' || typeof point.y !== 'number'
+      || !Number.isFinite(point.x) || !Number.isFinite(point.y)
+      || Math.abs(point.x) > 1_000_000 || Math.abs(point.y) > 1_000_000) return;
+    const current = state.current;
+    const cursor = { x: point.x, y: point.y };
+    if (kind === 'start') {
+      if (current.drag || !containsPoint(current.shape, { x: cursor.x - current.bounds.x, y: cursor.y - current.bounds.y })) return;
+      current.drag = { origin: avatarBounds(state.win), cursor };
+      stopFollowing(false, true);
+      return;
+    }
+    if (!current.drag) return;
+    try { placeAvatar(dragBounds(current.drag.origin, current.drag.cursor, cursor, area()), true); }
+    catch { finishTouch(); return; }
+    if (kind === 'end') finishTouch();
+  });
+  ipcMain.on('avatar:touch-menu', (event, revision: unknown, point: unknown) => {
+    if (!trusted(event, avatar, avatarUrl)) return;
+    const state = currentTouch(revision);
+    if (!state || state.current.kind !== 'direct' || state.current.drag || typeof point !== 'object'
+      || !point || !('x' in point) || !('y' in point) || typeof point.x !== 'number' || typeof point.y !== 'number'
+      || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+    if (containsPoint(state.current.shape, { x: point.x, y: point.y })) showAvatarMenu(state.win);
+  });
+  ipcMain.on('avatar:touch-cancel', (event, revision: unknown) => {
+    if (trusted(event, avatar, avatarUrl) && touch?.revision === revision) finishTouch();
+  });
   ipcMain.handle('model:read', async event => {
     if (!trusted(event, avatar, avatarUrl)) throw new Error('Denied sender');
     const selected = modelPath;
@@ -849,7 +1137,7 @@ async function start() {
     if (state.ok && (state.recovering || state.loading)) return;
     contextRecovering = state.recovering === true;
     modelLoaded = state.ok;
-    if (!state.ok) { dialogue?.stopVoice(); stopFollowing(true); cancelSeat(); setMoveMode(false); }
+    if (!state.ok) { finishTouch(); dialogue?.stopVoice(); stopFollowing(true); cancelSeat(); setMoveMode(false); }
     loadError = state.ok ? '' : String(state.error ?? 'モデル未選択').slice(0, 180);
     avatar?.webContents.send('avatar:visibility', visible);
     avatar?.webContents.send('avatar:posture', posture);
@@ -866,7 +1154,7 @@ async function start() {
   });
   ipcMain.handle('controls:status', event => {
     if (!trusted(event, controls, controlsUrl)) throw new Error('Denied sender');
-    return { model: modelPath ? path.basename(modelPath) : '', error: loadError, shortcuts, moving: moveMode, pointerPlacing: !!pointerPlacement, placementEscape, loaded: modelLoaded, scale, posture, facing, quiet, textureQuality, hasFavorite: !!favorite, seatCountdown, seating: !!pendingSeat, placementMessage, following: !!following, followCountdown, followReady: !!tracker?.ready, followMessage: followMessage() };
+    return { model: modelPath ? path.basename(modelPath) : '', error: loadError, shortcuts, moving: moveMode, pointerPlacing: !!pointerPlacement, placementEscape, loaded: modelLoaded, scale, posture, facing, quiet, directEnabled, textureQuality, hasFavorite: !!favorite, seatCountdown, seating: !!pendingSeat, placementMessage, following: !!following, followCountdown, followReady: !!tracker?.ready, followMessage: followMessage() };
   });
   let coreManagementTarget: string | null = null;
   dialogue = new DialogueWindowController({
@@ -874,6 +1162,7 @@ async function start() {
     preload: path.join(__dirname, 'dialogue-preload.cjs'), icon: icon(), area,
     anchor: () => avatar ? avatarBounds(avatar) : defaultBounds(area(), scale),
     canOpen: () => !quitting && !systemResting(), secure: secureWindow,
+    canPresent: () => visible && modelLoaded && !quitting && !systemResting() && !moveMode && !pointerPlacement && !pendingSeat,
     canInitiate: () => visible && modelLoaded && !quiet && !systemResting() && !moveMode,
     getReply: () => process.env.SHIZUKU_TEST === '1' ? dialogueTestReply : undefined,
     getAI: () => process.env.SHIZUKU_TEST === '1' ? dialogueTestAI : dialogueAI,
@@ -893,15 +1182,9 @@ async function start() {
         weight: visible && modelLoaded && !systemResting() ? weight : 0,
       });
     },
-    onReply: (provider, reaction) => {
-      if (visible && modelLoaded && !systemResting() && avatar && !avatar.isDestroyed()) {
-        if (provider === 'adaptive-core') {
-          if (reaction) avatar.webContents.send('avatar:core-reaction', { reaction, expires: Date.now() + 520 });
-        } else avatar.webContents.send('avatar:called', Date.now() + 2600);
-      }
-    },
-    onCancelPresentation: () => {
-      if (avatar && !avatar.isDestroyed()) avatar.webContents.send('avatar:core-reaction', null);
+    onPresentation: presentation => {
+      if (!avatar || avatar.isDestroyed()) return;
+      avatar.webContents.send('avatar:dialogue-presentation', presentation);
     },
   });
   tray = new Tray(icon());
@@ -922,8 +1205,9 @@ async function start() {
   shortcuts = bindings.map(([key, handler]) => globalShortcut.register(key, () => {
     if (!systemResting() || key.endsWith('+Q')) handler();
   })).every(Boolean);
+  if (process.platform === 'win32') globalShortcut.register('CommandOrControl+Alt+Shift+T', toggleTouch);
   updateMenu();
-  screen.on('display-metrics-changed', () => { dialogue?.close(); stopFollowing(true); cancelSeat(); setMoveMode(false); if (avatar && !avatar.isDestroyed()) placeAvatar(avatarBounds(avatar)); updateMenu(); });
+  screen.on('display-metrics-changed', () => { closeAvatarMenu(); finishTouch(); dialogue?.close(); stopFollowing(true); cancelSeat(); setMoveMode(false); if (avatar && !avatar.isDestroyed()) placeAvatar(avatarBounds(avatar)); updateMenu(); });
   tracker = new WindowTracker(onTrackedWindow, available => {
     if (quitting) return;
     if (!available) { stopFollowing(true); placementMessage = '窓の追従を使うには、アプリを再起動してください。'; }
@@ -938,7 +1222,7 @@ async function start() {
   if (quitting || !avatar || avatar.isDestroyed()) return;
   if (visible) setVisible(true);
   if (!modelPath) openControls();
-  if (process.argv.includes('--open-dialogue')) dialogue?.open();
+  if (process.argv.includes('--open-dialogue')) openAvatarDialogue();
   if (process.env.SHIZUKU_METRICS === '1') {
     metricsTimer = setInterval(() => {
       metricSamples.push({ time: new Date().toISOString(), visible, loaded: modelLoaded, scale, processes: app.getAppMetrics(), windowTracker: { pid: tracker?.pid, ready: tracker?.ready, stats: tracker?.stats } });
@@ -951,7 +1235,7 @@ async function start() {
     releaseStartupRead: () => { releaseStartupRead?.(); releaseStartupRead = undefined; },
     dialogue: () => dialogue?.window(), dialogueState: () => dialogue?.snapshot(),
     coreManagementTarget: () => coreManagementTarget,
-    openDialogue: () => dialogue?.open(), closeDialogue: () => dialogue?.close(),
+    openDialogue: openAvatarDialogue, closeDialogue: () => dialogue?.close(),
     setDialogueReply: (reply: typeof dialogueTestReply) => { dialogueTestReply = reply; },
     setDialogueAI: (connection: DialogueConnection | undefined) => { dialogueTestAI = connection; },
     setDialogueSpeech: (synthesize: SpeechSynthesizer | undefined) => { dialogueTestSpeech = synthesize; },
@@ -959,6 +1243,11 @@ async function start() {
     setMoveMode, moveState: () => ({ active: moveMode, revision: moveRevision, shape: moveShape, dragging: !!moveStart }),
     togglePointerPlacement, finishPointerPlacement, tickPointerPlacement,
     pointerState: () => ({ active: !!pointerPlacement, escape: placementEscape, timer: !!pointerTimer, origin: pointerPlacement?.bounds }),
+    touchState: () => ({ active: !!touch, revision: touchRevision, kind: touch?.kind ?? null, dragging: !!touch?.drag,
+      shape: touch?.shape ?? [], accepted: touchAccepted, directEnabled }),
+    avatarMenuOpen: () => !!avatarMenu,
+    closeAvatarMenu: () => { closeAvatarMenu(); updateMenu(); },
+    pointerGazeState: () => ({ running: !!gazeTimer, target: gazeTarget, enabled: gazeEnabled }),
     setScale, setPosture, setPresence, setTextureQuality, seatAtPoint, cancelSeat,
     startFollowing, scheduleFollowing, stopFollowing, onTrackedWindow,
     setForegroundFixture: (fixture: FixtureWindow) => tracker?.setForegroundFixture(fixture),
@@ -992,6 +1281,7 @@ else {
     if (quitting) return;
     stopFollowing(false); cancelSeat(); setMoveMode(false);
     quitting = true;
+    closeAvatarMenu(); finishTouch(); stopPointerGaze();
     dialogue?.dispose(); dialogue = null;
     avatarPlacementGeneration++;
     clearInterval(metricsTimer);

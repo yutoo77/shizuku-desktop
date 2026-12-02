@@ -1,5 +1,6 @@
 /** A brief local acknowledgement. Angles are radians; no queued actions or sound. */
 export const CALL_RESPONSE_MS = 2100;
+export const TOUCH_RESPONSE_MS = 1160;
 
 /**
  * @param {number} elapsedMs Time since the accepted call, measured monotonically.
@@ -20,6 +21,13 @@ export function sampleCallResponse(elapsedMs) {
     progress, done: false, nod,
     turn: -0.035 * presence, tilt: 0.025 * presence, expression: 0.18 * presence,
   };
+}
+
+/** A small acknowledgement of an intentional touch. Reuse the call's easing. */
+export function sampleTouchResponse(elapsedMs) {
+  const response = sampleCallResponse(elapsedMs * CALL_RESPONSE_MS / TOUCH_RESPONSE_MS);
+  return { ...response, nod: response.nod * .55, turn: response.turn * .5,
+    tilt: response.tilt * 1.7, expression: response.expression * .93 };
 }
 
 /** @param {string[]} names */

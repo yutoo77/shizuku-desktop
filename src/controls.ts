@@ -12,6 +12,7 @@ const pointerButton = document.querySelector<HTMLButtonElement>('#pointer-place'
 const callButton = document.querySelector<HTMLButtonElement>('#call')!;
 const seatButton = document.querySelector<HTMLButtonElement>('#seat')!;
 const quietButton = document.querySelector<HTMLButtonElement>('#quiet')!;
+const directButton = document.querySelector<HTMLButtonElement>('#direct')!;
 const followButton = document.querySelector<HTMLButtonElement>('#follow')!;
 let currentStatus: CompanionStatus | null = null;
 let busy = false;
@@ -56,6 +57,8 @@ function renderStatus(): void {
   seatButton.textContent = currentStatus.seatCountdown || currentStatus.seating ? '場所の指定をやめる' : '3秒後のポインター位置に座る';
   quietButton.setAttribute('aria-pressed', String(currentStatus.quiet));
   quietButton.textContent = currentStatus.quiet ? '動きを戻す' : '動きを休める';
+  directButton.setAttribute('aria-pressed', String(currentStatus.directEnabled));
+  directButton.textContent = currentStatus.directEnabled ? 'オン' : 'オフ';
   followButton.textContent = currentStatus.following ? '窓の追従をやめる' : currentStatus.followCountdown ? '窓の選択をやめる' : '窓を選んで座る';
   followButton.setAttribute('aria-pressed', String(currentStatus.following || !!currentStatus.followCountdown));
   document.querySelector('#move-hint')!.textContent = currentStatus.pointerPlacing
@@ -64,7 +67,7 @@ function renderStatus(): void {
     ? `あと${currentStatus.seatCountdown}秒。座らせたい場所へポインターを動かしてね。`
     : currentStatus.seating ? '座る位置を合わせています。'
     : currentStatus.moving ? 'しずくをドラッグしてね。操作がなければ30秒で戻ります。'
-    : currentStatus.placementMessage || '矢印でも位置を調整できます。');
+    : currentStatus.placementMessage || '');
 }
 
 async function status(): Promise<void> {

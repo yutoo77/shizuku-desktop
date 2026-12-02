@@ -212,9 +212,15 @@ try {
   assert.equal(await chat.evaluate(() => window.dialogue.mouth(999999, 'aa', 1)), false);
   pass('Actual avatar sender is rejected by all four voice IPC handlers. Renderer localhost fetch, forged voice values and stale playback IDs cannot reach speech or mouth control.');
 
+  await chat.locator('#dialogue-view').click();
+  await chat.waitForSelector('body[data-dialogue-view="compact"] #caption-toggle');
   await playing(1.1);
   const mouth = await avatar.evaluate(() => ({ weight: __diagnostics.mouthWeight, vowel: __diagnostics.mouthVowel, quiet: __diagnostics.quiet, animating: __diagnostics.animating }));
   assert.equal(mouth.quiet, true); assert.equal(mouth.animating, false); assert.equal(mouth.vowel, 'aa'); assert.ok(mouth.weight > 0);
+  assert.equal(await chat.locator('#compact-caption').isHidden(), true);
+  await chat.locator('#caption-toggle').click();
+  await chat.waitForSelector('#compact-caption');
+  assert.match(await chat.locator('#compact-caption').innerText(), /音声確認用の固定応答/u);
   playbackEvidence.push({ phase: 'playing', mouth, playback: await probeState() });
   await chat.screenshot({ path: path.join(directory, 'fixture-speaking.png') });
   await stopped();
@@ -224,6 +230,12 @@ try {
   await delay(350);
   assert.equal(await avatar.evaluate(() => __diagnostics.renderedFrames), frames, 'Quiet avatar returns to no repeating render work');
   playbackEvidence.push({ phase: 'ended', playback: await probeState() });
+  await chat.locator('#caption-toggle').click();
+  assert.equal(await chat.locator('#compact-caption').isHidden(), true);
+  await chat.locator('#dialogue-view').click();
+  await chat.waitForSelector('body[data-dialogue-view="full"] #messages');
+  assert.match(await chat.locator('#messages').innerText(), /音声確認用の固定応答/u);
+  pass('Compact voiced replies keep captions optional, and the same committed text remains in expanded history.');
   pass('A completed assistant reply produces one real decoded WebAudio source and positive VRM mouth weight. Natural end closes the context, mutes the chat and resets every mouth weight; quiet mode returns to no repeating frames.');
 
   const stale = await held('中止する音声。');
@@ -372,10 +384,15 @@ try {
   }
 
   const failed = await held('音声エラーの確認。');
+  if (await chat.locator('body').getAttribute('data-dialogue-view') !== 'compact') await chat.locator('#dialogue-view').click();
+  await chat.waitForSelector('body[data-dialogue-view="compact"] #caption-toggle');
+  assert.equal(await chat.locator('#caption-toggle').getAttribute('aria-pressed'), 'false');
   await app.evaluate((_electron, index) => voiceFixture.calls[index].reject(new Error('fixture-private-engine-response')), failed);
   await waitFor(async () => (await state()).voice.status === 'error', 'Safe voice error displayed');
   await stopped();
   assert.match(await chat.locator('#messages').innerText(), /音声確認用の固定応答/u);
+  await chat.waitForSelector('#compact-caption');
+  assert.match(await chat.locator('#compact-caption').innerText(), /音声確認用の固定応答/u);
   assert.doesNotMatch(await chat.locator('#error').innerText(), /fixture-private-engine-response/u);
   assert.match(await chat.locator('#error').innerText(), /VOICEVOX/u);
   const errorCount = await count(); await delay(150); assert.equal(await count(), errorCount);

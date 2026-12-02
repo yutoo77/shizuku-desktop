@@ -3,6 +3,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 // This bridge deliberately exposes no avatar, filesystem or desktop operations.
 contextBridge.exposeInMainWorld('dialogue', {
   getState: () => ipcRenderer.invoke('dialogue:state'),
+  setLayout: (view: 'compact' | 'full', contentHeight: number) => ipcRenderer.invoke('dialogue:layout', view, contentHeight),
   send: (text: string) => ipcRenderer.invoke('dialogue:send', text),
   setProvider: (provider: 'local-demo' | 'openai' | 'adaptive-core') => ipcRenderer.invoke('dialogue:provider', provider),
   listSharedMemories: () => ipcRenderer.invoke('dialogue:memory-list'),
@@ -12,6 +13,7 @@ contextBridge.exposeInMainWorld('dialogue', {
   setVoice: (enabled: boolean) => ipcRenderer.invoke('dialogue:voice', enabled),
   stopVoice: () => ipcRenderer.invoke('dialogue:voice-stop'),
   manualActivity: () => ipcRenderer.invoke('dialogue:manual-activity'),
+  composerActivity: (active: boolean) => ipcRenderer.invoke('dialogue:composer', active),
   setInitiative: (kind: 'display' | 'speak' | 'model', enabled: boolean) => ipcRenderer.invoke('dialogue:initiative', kind, enabled),
   voicePermit: (id: number) => ipcRenderer.invoke('dialogue:voice-permit', id),
   voiceSilent: (id: number) => ipcRenderer.invoke('dialogue:voice-silent', id),

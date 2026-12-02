@@ -4,6 +4,8 @@ body { margin: 0; }
 body.avatar, .avatar canvas { width: 100vw; height: 100vh; display: block; overflow: hidden; background: transparent; pointer-events: none; }
 body.avatar.move-mode, .avatar.move-mode canvas { pointer-events: auto; cursor: grab; touch-action: none; user-select: none; -webkit-app-region: no-drag; }
 body.avatar.move-dragging, .avatar.move-dragging canvas { cursor: grabbing; }
+body.avatar.touch-mode, .avatar.touch-mode canvas { pointer-events: auto; cursor: pointer; touch-action: none; user-select: none; -webkit-app-region: no-drag; }
+body.avatar.touch-dragging, .avatar.touch-dragging canvas { cursor: grabbing; }
 .placement-cue { display: none; position: fixed; top: 0; left: 50%; transform: translateX(-50%); padding: 2px 8px; border-radius: 8px; background: #f8fbfff0; color: #243f6a; font-size: 11px; white-space: nowrap; pointer-events: none; }
 .pointer-placement .placement-cue { display: block; }
 body.controls { background: #f8fbff; padding: 12px 20px; }
@@ -40,3 +42,28 @@ summary { cursor: pointer; margin-bottom: 10px; }
 details p { margin: 10px 0; font-size: 13px; overflow-wrap: anywhere; }
 #error { color: #8a3845; margin-top: 12px; }
 #error:empty { display: none; }
+
+body.controls { padding: 14px 18px 16px; color: #213449; background: #f6f8fb; }
+.settings-header h1 { margin: 0 0 12px; font-size: 18px; line-height: 1.35; font-weight: 650; }
+.settings-section { margin-top: 12px; border-top: 1px solid #dce3ed; padding-top: 9px; }
+.settings-section h2 { font-size: 12px; line-height: 1.4; color: #4d6277; margin: 0 0 6px; font-weight: 650; }
+.controls button { font-size: 13px; line-height: 1.4; padding: 5px 8px; border-color: #c4d2e1; }
+.controls .row { justify-content: flex-start; flex-wrap: wrap; margin-bottom: 6px; }
+.controls .row:last-child { margin-bottom: 0; }
+.controls .arrows { text-align: left; margin: 0 0 5px; }
+.controls .arrows button { min-width: 37px; margin: 1px 3px 1px 0; }
+.controls .appearance-options { justify-content: flex-start; gap: 13px; }
+.controls .size-options { margin-bottom: 5px; }
+.controls .size-options legend { text-align: left; margin-bottom: 2px; font-size: 12px; }
+.controls .size-choices { justify-content: flex-start; gap: 1px; }
+.controls .size-choices label { padding: 2px 4px; }
+.controls .presence-options { align-items: end; margin-bottom: 6px; }
+.controls .presence-options .size-options { margin-bottom: 0; }
+.settings-toggle { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; }
+.settings-toggle button { min-width: 52px; }
+.controls #move-hint { text-align: left; margin: 4px 0 6px; min-height: 0; font-size: 12px; }
+.controls #move-hint:empty { display: none; }
+.controls .setup { padding: 10px; background: #fff; border: 1px solid #dce3ed; border-radius: 8px; }
+.controls .setup p { margin-bottom: 6px; }
+.controls details { margin-top: 10px; padding-top: 8px; }
+.controls summary { font-size: 13px; margin-bottom: 4px; }

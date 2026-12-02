@@ -4,12 +4,13 @@
 /** @typedef {AudioPacket & {hasNext:boolean,gapMs:number}} SpeechSegment */
 /** @typedef {{signal:AbortSignal,guidance?:import('./adaptive-core.mjs').SpeechGuidance|null,onTiming?:(phase:string,segment:number)=>void}} SynthesisContext */
 /** @typedef {ReturnType<typeof import('./core-voice-lane.mjs').createCoreSpeechTurn>} CoreSpeechTurn */
+/** @typedef {'started'|'finished'|'stopped'|'failed'} PlaybackEvent */
 const PREPARE_ERROR = '声の準備が間に合いませんでした。文字で読んでね。';
 const PLAY_ERROR = '音声を再生できませんでした。次の送信で再度試せます。';
 const COORDINATION_ERROR = '音声を見送りました。別の画面の発話やCoreの接続を確認してね。';
 
-/** @param {{synthesize?:(text:string,context:SynthesisContext)=>Promise<AudioPacket>,stream?:(text:string,context:SynthesisContext)=>AsyncGenerator<SpeechSegment>,getLease?:(signal:AbortSignal,onLost:()=>void)=>Promise<CoreSpeechTurn>,metrics?:boolean,canPlay?:()=>boolean,onChange?:(state:unknown)=>void,onAudio?:(packet:import('./voice-playback.mjs').VoicePacket)=>void,onStop?:(id:number,confirm:boolean)=>void|Promise<boolean>,onFinish?:(kind:'manual'|'initiative')=>void,onMouth?:(vowel:string|null,weight:number)=>void}} options */
-export function createDialogueVoice({ synthesize, stream, getLease, metrics = false, canPlay = () => true, onChange = () => {}, onAudio = () => {}, onStop = () => {}, onFinish = () => {}, onMouth = () => {} }) {
+/** @param {{synthesize?:(text:string,context:SynthesisContext)=>Promise<AudioPacket>,stream?:(text:string,context:SynthesisContext)=>AsyncGenerator<SpeechSegment>,getLease?:(signal:AbortSignal,onLost:()=>void)=>Promise<CoreSpeechTurn>,metrics?:boolean,canPlay?:()=>boolean,onChange?:(state:unknown)=>void,onAudio?:(packet:import('./voice-playback.mjs').VoicePacket)=>void,onStop?:(id:number,confirm:boolean)=>void|Promise<boolean>,onFinish?:(kind:'manual'|'initiative')=>void,onMouth?:(vowel:string|null,weight:number)=>void,onPlayback?:(kind:'manual'|'initiative',event:PlaybackEvent)=>void}} options */
+export function createDialogueVoice({ synthesize, stream, getLease, metrics = false, canPlay = () => true, onChange = () => {}, onAudio = () => {}, onStop = () => {}, onFinish = () => {}, onMouth = () => {}, onPlayback }) {
   let enabled = false, disposed = false, revision = 0, active = null;
   let status = 'idle', error = null, timing = [];
   const snapshot = () => ({ enabled, status, error, id: revision, ...(metrics && { timing: timing.slice() }) });
@@ -22,7 +23,12 @@ export function createDialogueVoice({ synthesize, stream, getLease, metrics = fa
     operation.controller.abort();
     void operation.iterator?.return().catch(() => {});
   }
-  function stop() {
+  /** @param {'manual'|'initiative'} kind @param {PlaybackEvent} event */
+  function notifyPlayback(kind, event) {
+    try { onPlayback?.(kind, event); } catch { /* The avatar does not own playback or its release. */ }
+  }
+  /** @param {Exclude<PlaybackEvent,'started'>} reason */
+  function endOperation(reason) {
     const previous = active;
     active = null;
     if (previous) {
@@ -36,12 +42,14 @@ export function createDialogueVoice({ synthesize, stream, getLease, metrics = fa
     try { silence = onStop(++revision, dispatched); } catch { /* An unreachable renderer cannot confirm silence. */ }
     previous?.lease?.retire(dispatched ? Promise.resolve(silence).then(value => value === true) : Promise.resolve(true));
     onMouth(null, 0);
+    if (previous) notifyPlayback(previous.kind, reason);
     emit();
   }
+  function stop() { endOperation('stopped'); }
   function fail(operation, message) {
     if (!owns(operation)) return;
     mark(operation, 'failed');
-    stop(); error = message; status = 'error'; emit();
+    endOperation('failed'); error = message; status = 'error'; emit();
   }
   function setEnabled(value) {
     if (disposed || typeof value !== 'boolean') return false;
@@ -169,12 +177,13 @@ export function createDialogueVoice({ synthesize, stream, getLease, metrics = fa
       mark(operation, 'playing_ack', current.index);
       status = 'playing';
       operation.playTimer = setTimeout(() => fail(operation, '読み上げを終了しました。'), Math.ceil(current.duration * 1000) + 2000);
+      if (current.index === 0) notifyPlayback(operation.kind, 'started');
       emit(); return true;
     }
     if (state === 'ended' && status === 'playing') {
       clearTimeout(operation.playTimer);
       mark(operation, 'ended_ack', current.index);
-      if (!current.hasNext) { stop(); onFinish(operation.kind); return true; }
+      if (!current.hasNext) { endOperation('finished'); onFinish(operation.kind); return true; }
       operation.current = null; operation.endedAt = performance.now();
       if (operation.failed) { fail(operation, operation.failed); return true; }
       onMouth(null, 0);

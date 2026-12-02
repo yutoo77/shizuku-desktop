@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { createDialogueVoice } from '../src/dialogue-voice.mjs';
 
 function fixture() {
-  const calls = [], packets = [], mouths = [], stops = [];
+  const calls = [], packets = [], mouths = [], stops = [], playback = [];
   const voice = createDialogueVoice({
     synthesize: (text, { signal }) => new Promise((resolve, reject) => calls.push({ text, signal, resolve, reject })),
     onAudio: packet => packets.push(packet), onMouth: (...args) => mouths.push(args), onStop: id => stops.push(id),
+    onPlayback: (...args) => playback.push(args),
   });
   const packet = { audio: new ArrayBuffer(44), cues: [], duration: .01 };
-  return { voice, calls, packets, mouths, stops, packet };
+  return { voice, calls, packets, mouths, stops, playback, packet };
 }
 
 test('voice is opt-in; enabling never reads previous replies', async () => {
@@ -29,6 +30,7 @@ test('cancel aborts synthesis and discards a late result, without replay', async
   assert.equal(f.calls[0].signal.aborted, true);
   f.calls[0].resolve(f.packet); await pending;
   assert.equal(f.packets.length, 0);
+  assert.deepEqual(f.playback, [['manual', 'stopped']], 'cancellation does not ask the body to present a reply');
   assert.equal(f.voice.snapshot().status, 'idle');
   assert.deepEqual(f.mouths.at(-1), [null, 0]);
   f.voice.dispose();
@@ -68,6 +70,7 @@ test('synthesis failures expose a fixed error and leave text conversation indepe
   const f = fixture(); f.voice.setEnabled(true);
   const pending = f.voice.speak('返答'); f.calls[0].reject(new Error('http://secret/body')); await pending;
   assert.equal(f.voice.snapshot().status, 'error');
+  assert.deepEqual(f.playback, [['manual', 'failed']], 'no playback started, so the text response may be presented once');
   assert.match(f.voice.snapshot().error, /VOICEVOX/);
   assert.doesNotMatch(f.voice.snapshot().error, /secret/);
   f.voice.stop(); assert.equal(f.voice.snapshot().error, null);
@@ -140,7 +143,7 @@ test('one coordinated utterance retains its grant between segments, then waits f
 });
 
 function pipelineFixture({ metrics, canPlay } = {}) {
-  const pulls = [], packets = [], mouths = [];
+  const pulls = [], packets = [], mouths = [], playback = [];
   const voice = createDialogueVoice({
     async *stream(text, { signal, onTiming }) {
       for (let index = 0; index < 3; index++) {
@@ -150,10 +153,11 @@ function pipelineFixture({ metrics, canPlay } = {}) {
     },
     metrics, canPlay,
     onAudio: packet => packets.push(packet), onMouth: (...args) => mouths.push(args),
+    onPlayback: (...args) => playback.push(args),
   });
   voice.setEnabled(true);
   const release = (index, gapMs = 0) => pulls[index].resolve({ audio: new ArrayBuffer(44), cues: [], duration: .1, hasNext: pulls[index].index < 2, gapMs });
-  return { voice, pulls, packets, mouths, release };
+  return { voice, pulls, packets, mouths, playback, release };
 }
 
 test('committed reply pipelines only one future packet, preserving sequence and timing', async t => {
@@ -166,11 +170,13 @@ test('committed reply pipelines only one future packet, preserving sequence and 
   assert.equal(f.packets[0].retainContext, true);
   assert.equal(f.pulls.length, 2, 'next synthesis can already start');
   const one = f.packets[0].id;
+  assert.deepEqual(f.playback, [], 'synthesis and packet dispatch do not start the body cue');
   assert.ok(f.voice.report(one, 'playing'));
   f.release(1, 180); await tick();
   assert.equal(f.packets.length, 1, 'the prefetch cannot interrupt the current packet');
   assert.equal(f.pulls.length, 2, 'there is at most one look-ahead packet');
   assert.ok(f.voice.report(one, 'ended'));
+  assert.deepEqual(f.playback, [['manual', 'started']], 'the first pause is within the same reply');
   assert.deepEqual(f.mouths.at(-1), [null, 0]);
   assert.equal(f.voice.report(one, 'error'), false);
   t.mock.timers.tick(160);
@@ -186,6 +192,7 @@ test('committed reply pipelines only one future packet, preserving sequence and 
   assert.ok(three > two && f.voice.report(three, 'playing'));
   assert.equal(f.packets[2].retainContext, undefined);
   assert.ok(f.voice.report(three, 'ended'));
+  assert.deepEqual(f.playback, [['manual', 'started'], ['manual', 'finished']]);
   assert.equal(f.voice.snapshot().status, 'idle');
   const timing = f.voice.snapshot().timing;
   assert.equal(timing.filter(item => item.phase === 'playing_ack').length, 3);
@@ -224,6 +231,7 @@ test('a later local-engine failure keeps the current packet playing and the repl
   assert.equal(f.packets.length, 1);
   assert.ok(f.voice.report(id, 'ended'));
   assert.equal(f.voice.snapshot().status, 'error');
+  assert.deepEqual(f.playback, [['manual', 'started'], ['manual', 'failed']]);
   assert.doesNotMatch(f.voice.snapshot().error, /PRIVATE/);
   f.voice.dispose();
 });
