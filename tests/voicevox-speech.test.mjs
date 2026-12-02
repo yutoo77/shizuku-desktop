@@ -88,6 +88,100 @@ test('cue timeline includes consonants, pauses, pre/post silence, speed and fina
   for (const cue of output.cues) assert.ok(cue.start >= 0 && cue.start < cue.end && cue.end <= output.duration);
 });
 
+test('approved cadence becomes PCM silence and shifts mouth cues with the bounded local voice', async () => {
+  const calls = [];
+  const audio = wav(.4);
+  audio.fill(7, 44);
+  const adapter = createVoicevoxSpeech({ async fetchImpl(url, request) {
+    calls.push({ url: new URL(url), request });
+    return request.body ? new Response(audio) : json(query());
+  } });
+  const result = await adapter.synthesize('春が来た。次は花が咲く。', { guidance: { gapMs: 180, speedPercent: 92 } });
+  assert.deepEqual(calls.map(({ url }) => url.pathname), ['/audio_query', '/synthesis', '/audio_query', '/synthesis']);
+  assert.deepEqual(calls.filter(({ url }) => url.pathname === '/audio_query').map(({ url }) => url.searchParams.get('text')),
+    ['春が来た。', '次は花が咲く。']);
+  for (const { request, url } of calls) {
+    assert.equal(url.searchParams.get('speaker'), '14');
+    if (request.body) assert.equal(JSON.parse(request.body).speedScale, .8832);
+  }
+  const bytes = new Uint8Array(result.audio), samples = new DataView(result.audio);
+  const firstEnd = 44 + .4 * 48000, gapEnd = firstEnd + .18 * 48000;
+  assert.equal(samples.getUint32(40, true), bytes.byteLength - 44);
+  assert.ok(bytes.subarray(44, firstEnd).every(value => value === 7));
+  assert.ok(bytes.subarray(firstEnd, gapEnd).every(value => value === 0));
+  assert.ok(bytes.subarray(gapEnd).every(value => value === 7));
+  near(result.duration, .98);
+  near(result.cues[1].start, .68);
+  near(result.cues[1].end, .88);
+});
+
+test('committed closed sentences yield independently at the approved rate before fetching the next', async () => {
+  const calls = [], timing = [];
+  const adapter = createVoicevoxSpeech({ async fetchImpl(url, request) {
+    const target = new URL(url);
+    if (request.body) {
+      assert.equal(target.searchParams.get('speaker'), '14');
+      assert.equal(JSON.parse(request.body).speedScale, .8832);
+    }
+    calls.push(target);
+    return request.body ? new Response(wav()) : json(query());
+  } });
+  const iterator = adapter.stream('数値は3.14です。次へ進もう？ 最後はこれ。', {
+    guidance: { gapMs: 180, speedPercent: 92 }, onTiming: (...mark) => timing.push(mark),
+  });
+  assert.equal(calls.length, 0);
+  const first = (await iterator.next()).value;
+  assert.equal(calls.length, 2);
+  assert.equal(first.hasNext, true);
+  assert.equal(first.gapMs, 0);
+  assert.equal(first.duration, .4);
+  assert.deepEqual(Object.keys(first).sort(), ['audio', 'cues', 'duration', 'gapMs', 'hasNext']);
+  const second = (await iterator.next()).value;
+  assert.equal(second.hasNext, true); assert.equal(second.gapMs, 180);
+  const third = (await iterator.next()).value;
+  assert.equal(third.hasNext, false); assert.equal(third.gapMs, 180);
+  assert.equal((await iterator.next()).done, true);
+  assert.deepEqual(calls.filter(url => url.pathname === '/audio_query').map(url => url.searchParams.get('text')),
+    ['数値は3.14です。', '次へ進もう？', '最後はこれ。']);
+  assert.deepEqual(timing.filter(([phase]) => phase === 'wav_validated'), [['wav_validated', 0], ['wav_validated', 1], ['wav_validated', 2]]);
+});
+
+test('ordinary zero-gap sentences can pipeline; code, quote continuations and incomplete final spans stay intact', async () => {
+  const requests = [];
+  const adapter = createVoicevoxSpeech({ async fetchImpl(url, request) {
+    if (!request.body) requests.push(new URL(url).searchParams.get('text'));
+    return request.body ? new Response(wav()) : json(query());
+  } });
+  async function stream(text) { const result = []; for await (const segment of adapter.stream(text)) result.push(segment); return result; }
+  assert.deepEqual((await stream('最初。おしまい。')).map(x => x.gapMs), [0, 0]);
+  assert.deepEqual(requests.splice(0), ['最初。', 'おしまい。']);
+  for (const text of ['「また明日。今日はここまで。」次に進もう。', 'ここは（手順1。手順2。）です。次へ。',
+    '最初。途中まで', '変数 `x`。次へ。', 'リンクはhttps://example.invalid。次へ。']) {
+    assert.deepEqual((await stream(text)).map(x => x.hasNext), [false]);
+    assert.deepEqual(requests.splice(0), [text]);
+  }
+});
+
+test('paused production iteration aborts without requesting the next former sentence', async () => {
+  const { adapter, calls } = fake();
+  const controller = new AbortController();
+  const iterator = adapter.stream('返答一。返答二。', { signal: controller.signal });
+  assert.equal((await iterator.next()).value.hasNext, true);
+  controller.abort();
+  assert.ok(calls.every(call => call.request.signal.aborted));
+  await assert.rejects(iterator.next(), aborted);
+  assert.equal(calls.length, 2);
+});
+
+test('aggregate playback duration including cadence limits the streamed reply', async () => {
+  const adapter = createVoicevoxSpeech({ async fetchImpl(_url, request) {
+    return request.body ? new Response(wav(45)) : json(query());
+  } });
+  const iterator = adapter.stream('第一文です。第二文です。', { guidance: { gapMs: 180 } });
+  assert.equal((await iterator.next()).value.duration, 45);
+  await assert.rejects(iterator.next(), code('invalid-response'));
+});
+
 test('all five mouth shapes are mapped, unvoiced vowels preserve shape, zero lengths and silence do not open the mouth', async () => {
   const input = query();
   input.accent_phrases[0].moras = ['a', 'I', 'u', 'E', 'o', 'N', 'cl', 'pau'].map(vowel => mora(vowel, 0.05));

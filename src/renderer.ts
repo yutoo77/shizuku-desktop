@@ -241,6 +241,12 @@ try {
     pendingCall = { revision, expires: expiresAt };
     tryStartCall();
   }));
+  unsubscribers.push(window.companion.onCoreReaction(reaction => {
+    if (reaction === null) { avatar?.clearCoreReaction(); return; }
+    if (disposed || loading || !windowVisible || document.hidden || !avatar?.diagnostics.loaded
+      || avatar.diagnostics.contextLost || moveActive || pendingSeat !== null) return;
+    avatar.presentCoreReaction(reaction);
+  }));
   unsubscribers.push(window.companion.onMouth(state => {
     if (disposed || loading || !windowVisible || document.hidden || !avatar?.diagnostics.loaded
       || avatar.diagnostics.contextLost || moveActive) {

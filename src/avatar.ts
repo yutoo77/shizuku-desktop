@@ -7,6 +7,7 @@ import { GLTFLoader, type GLTFParser } from 'three/addons/loaders/GLTFLoader.js'
 import { VRMHumanBoneName, VRMLoaderPlugin, VRMUtils, type VRM } from '@pixiv/three-vrm';
 import { rgbaToShape } from './move-policy.mjs';
 import { CALL_RESPONSE_MS, callExpression, sampleCallResponse } from './call-response.mjs';
+import { CORE_REACTION_MS, sampleCoreReaction, type DesktopReaction } from './core-performance.mjs';
 import { ModelImages, trackModelImages, type TextureQuality } from './model-images';
 import { STANDING_POSE, SITTING_POSE, POSTURE_TRANSITION_MS, postureEase } from './posture.mjs';
 
@@ -27,6 +28,7 @@ export interface AvatarDiagnostics {
   moving: boolean;
   reacting: boolean;
   reactionProgress: number;
+  coreGesture: DesktopReaction['gesture'] | null;
   mouthVowel: MouthVowel | null;
   mouthWeight: number;
   mouthWeights: Record<MouthVowel, number>;
@@ -66,6 +68,9 @@ export class Avatar {
   private mouthTimer: ReturnType<typeof setTimeout> | null = null;
   private reactionStarted: number | null = null;
   private reactionExpression: string | null = null;
+  private readonly reactionNames = new Set<string>();
+  private localCallFace: string | null = null;
+  private replyReaction: DesktopReaction | null = null;
   private reactionExpressionRest = 0;
   private visible = true;
   private moving = false;
@@ -97,7 +102,7 @@ export class Avatar {
   public readonly diagnostics: AvatarDiagnostics = {
     quiet: false, facing: 'right', changingFacing: false, seatAnchor: null,
     loaded: false, visible: true, animating: false, contextLost: false, reducedMotion: false, moving: false,
-    reacting: false, reactionProgress: 0,
+    reacting: false, reactionProgress: 0, coreGesture: null,
     mouthVowel: null, mouthWeight: 0, mouthWeights: { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 },
     posture: 'standing', postureBlend: 0, changingPosture: false,
     renderedFrames: 0, fps: 0, modelName: null, triangles: 0, drawCalls: 0,
@@ -177,7 +182,8 @@ export class Avatar {
       this.postureMix = selectedMix;
       this.applyPosture();
       const expressions = Object.keys(vrm.expressionManager?.expressionMap ?? {});
-      this.reactionExpression = callExpression(expressions);
+      this.localCallFace = callExpression(expressions);
+      for (const name of ['happy', 'relaxed']) if (expressions.includes(name)) this.reactionNames.add(name);
       this.blinkNames = expressions.includes('blink') ? ['blink']
         : expressions.filter(name => name === 'blinkLeft' || name === 'blinkRight');
       if (this.hasContext()) vrm.update(0);
@@ -217,7 +223,8 @@ export class Avatar {
     this.modelImages = null;
     this.bones.clear();
     this.blinkNames = [];
-    this.reactionExpression = null;
+    this.localCallFace = null;
+    this.reactionNames.clear();
     this.elapsed = 0;
     this.finishPosture();
     this.finishFacing();
@@ -283,17 +290,22 @@ export class Avatar {
     this.mouthTimer = null;
     const expressions = this.vrm.expressionManager;
     const supported = vowel !== null && Boolean(expressions?.expressionMap[vowel]);
-    this.diagnostics.mouthVowel = supported && weight > 0 ? vowel : null;
-    this.diagnostics.mouthWeight = supported ? weight : 0;
-    for (const name of MOUTH_VOWELS) {
-      const value = supported && name === vowel ? weight : 0;
-      this.diagnostics.mouthWeights[name] = value;
-      if (expressions?.expressionMap[name]) expressions.setValue(name, value);
+    const nextVowel = supported && weight > 0 ? vowel : null;
+    const nextWeight = nextVowel !== null ? weight : 0;
+    const changed = nextVowel !== this.diagnostics.mouthVowel || nextWeight !== this.diagnostics.mouthWeight;
+    if (changed) {
+      this.diagnostics.mouthVowel = nextVowel;
+      this.diagnostics.mouthWeight = nextWeight;
+      for (const name of MOUTH_VOWELS) {
+        const value = name === nextVowel ? nextWeight : 0;
+        this.diagnostics.mouthWeights[name] = value;
+        if (expressions?.expressionMap[name]) expressions.setValue(name, value);
+      }
+      // Quiet only redraws on a different mouth pose. Silence and unsupported
+      // visemes can arrive as clock samples without needing a GPU frame.
+      if (this.still()) { expressions?.update(); this.renderCurrentFrame(); }
     }
-    // The ordinary 30 Hz render timer will consume the expression. A quiet pose
-    // draws only on speech samples; no idle timer or spring simulation is added.
-    if (this.still()) { expressions?.update(); this.renderCurrentFrame(); }
-    if (this.diagnostics.mouthWeight > 0) {
+    if (nextWeight > 0) {
       this.mouthTimer = setTimeout(() => { this.mouthTimer = null; this.clearMouth(true); }, 250);
     }
   }
@@ -379,16 +391,38 @@ export class Avatar {
 
   /** Accept one short response; repeated calls never queue or prolong it. */
   public call(): boolean {
+    return this.startReaction(null);
+  }
+
+  public presentCoreReaction(reaction: DesktopReaction): boolean {
+    return this.startReaction(reaction);
+  }
+
+  public clearCoreReaction(): void {
+    if (!this.replyReaction) return;
+    this.cancelReaction();
+    if (this.hasContext() && this.visible && !this.moving && this.vrm && this.still()) {
+      this.vrm.expressionManager?.update();
+      this.renderCurrentFrame();
+    }
+  }
+
+  private startReaction(cue: DesktopReaction | null): boolean {
     if (!this.hasContext() || !this.visible || this.moving || !this.vrm || this.reactionStarted !== null) return false;
+    const face = cue ? this.reactionNames.has(cue.face) ? cue.face : null : this.localCallFace;
+    if (cue && (this.still() || cue.motion === 0) && !face) return false;
+    this.reactionExpression = face;
+    this.replyReaction = cue;
     this.reactionExpressionRest = this.reactionExpression
       ? this.vrm.expressionManager?.getValue(this.reactionExpression) ?? 0 : 0;
     this.reactionStarted = performance.now();
     this.diagnostics.reacting = true;
+    this.diagnostics.coreGesture = cue?.gesture ?? null;
     this.diagnostics.reactionProgress = 0;
     if (this.still()) {
       // Preserve the still bones and spring state. Only the expression is applied,
       // then one timer restores it; reduced motion never starts a render loop.
-      this.applyReactionExpression(0.18);
+      this.applyReactionExpression(cue?.expression ?? 0.18);
       this.vrm.expressionManager?.update();
       if (!this.renderCurrentFrame()) return false;
       this.reactionTimer = setTimeout(() => {
@@ -397,7 +431,7 @@ export class Avatar {
         if (!this.hasContext() || !this.visible || this.moving || !this.vrm) return;
         this.vrm.expressionManager?.update();
         this.renderCurrentFrame();
-      }, CALL_RESPONSE_MS);
+      }, cue ? CORE_REACTION_MS : CALL_RESPONSE_MS);
     } else this.resume();
     return true;
   }
@@ -567,7 +601,10 @@ export class Avatar {
     this.reactionTimer = null;
     if (this.reactionStarted !== null) this.applyReactionExpression(0);
     this.reactionStarted = null;
+    this.reactionExpression = null;
+    this.replyReaction = null;
     this.diagnostics.reacting = false;
+    this.diagnostics.coreGesture = null;
     this.diagnostics.reactionProgress = completed ? 1 : 0;
   }
 
@@ -612,16 +649,19 @@ export class Avatar {
     let nod = 0;
     let turn = 0;
     let tilt = 0;
+    let chest = 0;
     if (this.reactionStarted !== null && !this.still()) {
-      const reaction = sampleCallResponse(performance.now() - this.reactionStarted);
+      const timeInReaction = performance.now() - this.reactionStarted;
+      const reaction = this.replyReaction ? sampleCoreReaction(this.replyReaction, timeInReaction)
+        : { ...sampleCallResponse(timeInReaction), chest: 0 };
       this.diagnostics.reactionProgress = reaction.progress;
-      ({ nod, turn, tilt } = reaction);
+      ({ nod, turn, tilt, chest } = reaction);
       this.applyReactionExpression(reaction.expression);
       if (reaction.done) this.cancelReaction(true);
     }
     this.pose(VRMHumanBoneName.Head, Math.sin(time * 0.53) * 0.008 + nod,
       -this.facingMix * (0.07 + this.postureMix * 0.2) + Math.sin(time * 0.23) * 0.025 + turn, Math.sin(time * 0.31) * 0.012 + tilt);
-    this.pose(VRMHumanBoneName.Chest, Math.sin(time * 1.35) * 0.004, 0, 0);
+    this.pose(VRMHumanBoneName.Chest, Math.sin(time * 1.35) * 0.004 + chest, 0, 0);
     const blinkPhase = (time + 1.8) % 5.6;
     const blink = !this.still() && blinkPhase < 0.18
       ? Math.sin(blinkPhase / 0.18 * Math.PI) : 0;

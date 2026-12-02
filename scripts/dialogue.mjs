@@ -156,15 +156,15 @@ try {
 
   const rememberedMessages = (await state()).messages;
   await chat.locator('#message').fill('まだ送っていない一言');
-  await chat.locator('#options summary').click();
+  await chat.locator('#options > summary').click();
   await chat.locator('#provider').focus();
   await chat.locator('#provider').press('Escape');
   assert.equal(await main(() => __shizuku.dialogue()?.id), id);
   assert.equal(await chat.locator('#options').evaluate(element => element.open), false);
-  assert.equal(await chat.evaluate(() => document.activeElement === document.querySelector('#options summary')), true);
+  assert.equal(await chat.evaluate(() => document.activeElement === document.querySelector('#options > summary')), true);
   assert.equal(await chat.locator('#message').inputValue(), 'まだ送っていない一言');
   assert.deepEqual((await state()).messages, rememberedMessages);
-  await chat.locator('#options summary').click();
+  await chat.locator('#options > summary').click();
   await chat.locator('#message').focus();
   await chat.locator('#message').press('Escape');
   assert.equal(await chat.locator('#options').evaluate(element => element.open), false);
@@ -180,10 +180,10 @@ try {
   await holdSendAcknowledgement();
   await chat.locator('#send').click();
   await waitFor(() => main(() => !!sendAcknowledgement), 'Held acceptance before moving to settings');
-  await chat.locator('#options summary').click();
+  await chat.locator('#options > summary').click();
   await releaseSendAcknowledgement();
   await chat.waitForFunction(() => document.querySelector('#message').value === '');
-  assert.equal(await chat.evaluate(() => document.activeElement === document.querySelector('#options summary')), true);
+  assert.equal(await chat.evaluate(() => document.activeElement === document.querySelector('#options > summary')), true);
   assert.equal(await chat.evaluate(() => window.inputFocusCalls), 0);
   checks.push('A delayed send acknowledgement does not move focus away from settings selected after the send click.');
 
@@ -231,6 +231,16 @@ try {
   assert.equal(await chat.locator('#message').inputValue(), 'これは次の下書き');
   assert.equal(await chat.evaluate(() => window.inputFocusCalls), 0);
   checks.push('Typing a newer draft while acceptance is delayed preserves that draft and does not perform a later focus return.');
+  await main(() => replyQueue[0].reject(new Error('discarded provider details')));
+  await chat.locator('#restore-draft').waitFor({ state: 'visible' });
+  assert.equal(await chat.locator('#message').inputValue(), 'これは次の下書き');
+  assert.match(await chat.locator('#error').innerText(), /届いたか確認できません/);
+  await chat.locator('#restore-draft').click();
+  assert.equal(await chat.locator('#message').inputValue(), '送信する最初の文');
+  await chat.locator('#restore-draft').click();
+  assert.equal(await chat.locator('#message').inputValue(), 'これは次の下書き');
+  assert.equal(await main(() => replyQueue.length), 1);
+  checks.push('An uncertain reply preserves both drafts, with a reversible explicit swap and no second request.');
 
   await open('held');
   await chat.locator('#message').fill('日本語を確定する');
@@ -244,6 +254,7 @@ try {
   await chat.locator('#message').evaluate(element => element.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })));
   await chat.locator('#message').press('Shift+Enter');
   assert.equal((await state()).messages.length, 0);
+  const imeDraft = await chat.locator('#message').inputValue();
   await chat.locator('#message').press('Enter');
   await waitFor(async () => (await state()).status === 'pending', 'IME-confirmed send');
   assert.equal(await chat.evaluate(() => window.dialogue.send('duplicate')), false);
@@ -252,6 +263,8 @@ try {
 
   await chat.locator('#cancel').click();
   assert.equal(await main(() => replyQueue[0].signal.aborted), true);
+  await chat.waitForFunction(value => document.querySelector('#message').value === value, imeDraft);
+  assert.equal(await main(() => replyQueue.length), 1);
   await chat.locator('#message').fill('新しい返事を待つ'); await chat.locator('#send').click();
   await waitFor(() => main(() => replyQueue.length === 2), 'Second held reply');
   await main(() => replyQueue[0].resolve('古い返事'));
@@ -264,7 +277,7 @@ try {
 
   await chat.locator('#message').fill('消してから遅れて失敗'); await chat.locator('#send').click();
   await waitFor(() => main(() => replyQueue.length === 3), 'Third held reply');
-  await chat.locator('#options summary').click(); await chat.locator('#clear').click();
+  await chat.locator('#options > summary').click(); await chat.locator('#clear').click();
   await main(() => replyQueue[2].reject(new Error('private-provider-details')));
   await delay(80);
   assert.deepEqual((await state()).messages, []); assert.equal((await state()).error, null);
@@ -273,6 +286,8 @@ try {
   await main(() => replyQueue[3].reject(new Error('private-provider-details')));
   await waitFor(async () => (await state()).status === 'error', 'Failure shown');
   assert.doesNotMatch(await chat.locator('#error').innerText(), /private-provider/);
+  await chat.waitForFunction(() => document.querySelector('#message').value === '失敗のあとに戻る');
+  assert.equal(await main(() => replyQueue.length), 4);
   await chat.locator('#message').fill('再送'); await chat.locator('#send').click();
   await waitFor(() => main(() => replyQueue.length === 5), 'Retry after error');
   await main(() => replyQueue[4].resolve('戻ったよ。'));

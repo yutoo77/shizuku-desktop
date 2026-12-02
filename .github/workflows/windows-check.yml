@@ -1,6 +1,6 @@
 name: Windows checks
 
-# Model-free checks on a standard hosted Windows runner.
+# Standard hosted runner; source publication was verified before enabling these triggers.
 on:
   push:
     branches: [main]

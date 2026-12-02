@@ -1,4 +1,4 @@
-export {};
+import type { DesktopReaction } from './core-performance.mjs';
 declare global {
   interface Window {
     companion: {
@@ -8,6 +8,7 @@ declare global {
       onVisibility(callback: (visible: boolean) => void): () => void;
       onModelChanged(callback: () => void): () => void;
       onCalled(callback: (expiresAt: number) => void): () => void;
+      onCoreReaction(callback: (state: DesktopReaction | null) => void): () => void;
       onMouth(callback: (state: {vowel: 'aa'|'ih'|'ou'|'ee'|'oh'|null; weight: number}) => void): () => void;
       onPosture(callback: (posture: 'standing' | 'sitting') => void): () => void;
       onPresence(callback: (state: { facing: 'left' | 'right'; quiet: boolean }) => void): () => void;

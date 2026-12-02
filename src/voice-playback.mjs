@@ -1,17 +1,22 @@
 /** @typedef {'aa'|'ih'|'ou'|'ee'|'oh'} MouthVowel */
-/** @typedef {{id:number, audio:ArrayBuffer, cues:Array<{start:number,end:number,vowel:MouthVowel}>, duration:number}} VoicePacket */
+/** @typedef {{id:number, audio:ArrayBuffer, cues:Array<{start:number,end:number,vowel:MouthVowel}>, duration:number, retainContext?:boolean, coordinated?:boolean, initiative?:boolean}} VoicePacket */
 
 const VOWELS = new Set(['aa', 'ih', 'ou', 'ee', 'oh']);
 const MAX_AUDIO_BYTES = 8 * 1024 * 1024;
 const MAX_DURATION = 90;
+const PERMIT_HEADROOM_MS = 120;
+const PERMIT_REFRESH_MS = 700;
 
 /**
  * Plays one explicitly requested reply. The audio clock drives the mouth; no
  * microphone, media URL, network request, or timer survives a finished reply.
- * @param {{contextFactory?:()=>AudioContext,onMouth?:(id:number,vowel:MouthVowel|null,weight:number)=>void,onState?:(id:number,state:'playing'|'ended'|'error')=>void,setIntervalImpl?:typeof setInterval,clearIntervalImpl?:typeof clearInterval,setTimeoutImpl?:typeof setTimeout,clearTimeoutImpl?:typeof clearTimeout}} options
+ * @param {{contextFactory?:()=>AudioContext,permit?:(id:number)=>Promise<number>,clock?:()=>number,wallClock?:()=>number,onMouth?:(id:number,vowel:MouthVowel|null,weight:number)=>void,onState?:(id:number,state:'playing'|'ended'|'error')=>void,setIntervalImpl?:typeof setInterval,clearIntervalImpl?:typeof clearInterval,setTimeoutImpl?:typeof setTimeout,clearTimeoutImpl?:typeof clearTimeout}} options
  */
 export function createVoicePlayback({
   contextFactory = () => new AudioContext(),
+  permit,
+  clock = () => performance.now(),
+  wallClock = Date.now,
   onMouth = () => {},
   onState = () => {},
   setIntervalImpl = setInterval,
@@ -22,10 +27,14 @@ export function createVoicePlayback({
   let context = null;
   let source = null;
   let timer = null;
+  let permitTimer = null;
+  let expiryTimer = null;
   let currentId = null;
   let revision = 0;
   let disposed = false;
   const preparations = new Set();
+  const closing = new Set();
+  let closeFailed = false;
 
   function emitMouth(id, vowel, weight) {
     try { onMouth(id, vowel, weight); } catch { /* UI teardown cannot retain audio. */ }
@@ -37,7 +46,11 @@ export function createVoicePlayback({
 
   function releaseSource() {
     if (timer !== null) clearIntervalImpl(timer);
+    if (permitTimer !== null) clearTimeoutImpl(permitTimer);
+    if (expiryTimer !== null) clearTimeoutImpl(expiryTimer);
     timer = null;
+    permitTimer = null;
+    expiryTimer = null;
     const previous = source;
     const previousId = currentId;
     source = null;
@@ -56,9 +69,21 @@ export function createVoicePlayback({
     context = null;
     for (const finish of preparations) finish(false);
     if (previous && previous.state !== 'closed') {
-      try { void previous.close().catch(() => {}); } catch { /* Already closing. */ }
+      try {
+        const completion = previous.close().then(() => true, () => { closeFailed = true; return false; });
+        closing.add(completion);
+        void completion.then(() => closing.delete(completion));
+      } catch { closeFailed = true; }
     }
   }
+
+  async function requestPermit(id) {
+    const began = clock(), wallBegan = wallClock();
+    const time = await permit?.(id);
+    if (!Number.isSafeInteger(time) || time <= PERMIT_HEADROOM_MS || time > 6000) throw new Error('Voice permit unavailable');
+    return { until: began + time - PERMIT_HEADROOM_MS, wall: wallBegan + time - PERMIT_HEADROOM_MS };
+  }
+  const remaining = grant => Math.min(grant.until - clock(), grant.wall - wallClock());
 
   function resumeBounded(prepared) {
     return new Promise(resolve => {
@@ -124,6 +149,9 @@ export function createVoicePlayback({
         || !Number.isFinite(buffer.sampleRate) || buffer.sampleRate <= 0
         || !Number.isSafeInteger(buffer.length) || buffer.length <= 0
         || !Number.isSafeInteger(buffer.numberOfChannels) || buffer.numberOfChannels < 1 || buffer.numberOfChannels > 2) throw new Error('invalid audio');
+      let grant = packet.coordinated === true ? await requestPermit(id) : null;
+      if (!current()) return;
+      if (grant && (remaining(grant) <= 0 || playbackContext.state !== 'running')) throw new Error('Voice permit expired');
       const channels = Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel));
       const playingSource = playbackContext.createBufferSource();
       source = playingSource;
@@ -136,13 +164,13 @@ export function createVoicePlayback({
         if (!ownsSource()) return;
         revision += 1;
         releaseSource();
-        releaseContext();
+        if (state !== 'ended' || !packet.retainContext) releaseContext();
         emitState(id, state);
       };
       const tick = () => {
         if (!ownsSource()) return;
         const elapsed = Math.max(0, playbackContext.currentTime - started);
-        if (playbackContext.state !== 'running') { finish('error'); return; }
+        if (playbackContext.state !== 'running' || (grant && remaining(grant) <= 0)) { finish('error'); return; }
         if (elapsed >= buffer.duration) { finish('ended'); return; }
         while (cueIndex < cues.length && cues[cueIndex].end <= elapsed) cueIndex += 1;
         const cue = cues[cueIndex];
@@ -157,8 +185,29 @@ export function createVoicePlayback({
         const weight = Number.isFinite(rms) ? Math.min(0.85, Math.max(0, (rms - 0.012) * 3.2)) : 0;
         emitMouth(id, weight > 0 ? cue.vowel : null, weight);
       };
-      playingSource.onended = () => finish('ended');
+      function armPermit() {
+        const time = grant ? remaining(grant) : 0;
+        if (time <= 0) { finish('error'); return; }
+        // Schedule silence in the audio graph even if the renderer JS event loop stalls.
+        playingSource.stop(playbackContext.currentTime + time / 1000);
+        if (expiryTimer !== null) clearTimeoutImpl(expiryTimer);
+        expiryTimer = setTimeoutImpl(() => finish('error'), Math.ceil(time));
+        permitTimer = setTimeoutImpl(() => {
+          void (async () => {
+            try {
+              const next = await requestPermit(id);
+              if (!ownsSource()) return;
+              if (remaining(grant) <= 0 || playbackContext.state !== 'running') { finish('error'); return; }
+              grant = next;
+              armPermit();
+            } catch { finish('error'); }
+          })();
+        }, PERMIT_REFRESH_MS);
+      }
+      playingSource.onended = () => finish(grant && playbackContext.currentTime - started < buffer.duration - 0.030 ? 'error' : 'ended');
       playingSource.start();
+      if (grant) armPermit();
+      if (!ownsSource()) return;
       emitState(id, 'playing');
       if (!ownsSource()) return;
       tick();
@@ -176,6 +225,7 @@ export function createVoicePlayback({
     revision += 1;
     releaseSource();
     releaseContext();
+    return Promise.all([...closing]).then(results => !closeFailed && results.every(Boolean));
   }
 
   function dispose() {
@@ -190,7 +240,9 @@ export function createVoicePlayback({
 function validPacket(packet) {
   if (!(packet.audio instanceof ArrayBuffer) || packet.audio.byteLength === 0 || packet.audio.byteLength > MAX_AUDIO_BYTES
     || !Number.isFinite(packet.duration) || packet.duration <= 0 || packet.duration > MAX_DURATION
-    || !Array.isArray(packet.cues) || packet.cues.length > 6000) return false;
+    || !Array.isArray(packet.cues) || packet.cues.length > 6000
+    || (packet.coordinated !== undefined && packet.coordinated !== true) || (packet.initiative !== undefined &&
+      (packet.initiative !== true || packet.coordinated !== true))) return false;
   let end = 0;
   for (const cue of packet.cues) {
     if (!cue || !Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.start < end

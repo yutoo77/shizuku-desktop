@@ -77,7 +77,7 @@ async function open() {
   await recordPids();
 }
 async function options(opened) {
-  if (await chat.locator('#options').evaluate(element => element.open) !== opened) await chat.locator('#options summary').click();
+  if (await chat.locator('#options').evaluate(element => element.open) !== opened) await chat.locator('#options > summary').click();
 }
 async function enable(value = true) {
   await options(true);

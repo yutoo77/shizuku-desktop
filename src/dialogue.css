@@ -60,6 +60,11 @@ select { width: 100%; min-height: 34px; margin-top: 5px; border: 1px solid #bdcf
 #transmission { margin: 0; font-size: 11px; color: #587488; line-height: 1.4; }
 .options-panel p { margin: 0 0 10px; }
 .options-panel button { width: 100%; font-size: 12px; }
+#shared-memory { margin-top: 10px; }
+#shared-memory > summary { width: 100%; height: auto; min-height: 32px; display: list-item; list-style: revert; padding: 6px 8px; font-size: 13px; }
+#shared-memory > summary::-webkit-details-marker { display: inline; }
+#shared-memory textarea, #shared-memory button + button { margin-top: 6px; }
+#shared-memory-status:not(:empty) { margin: 6px 0 0; }
 .voice-toggle { display: flex; align-items: center; gap: 5px; margin-top: 10px; }
 .voice-toggle input { width: 16px; height: 16px; accent-color: #457ca4; }
 .voice-help { color: #587488; font-size: 11px; }
@@ -72,7 +77,10 @@ select { width: 100%; min-height: 34px; margin-top: 5px; border: 1px solid #bdcf
 .message { max-width: 94%; margin: 0; border-radius: 11px; padding: 9px 11px; line-height: 1.65; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .message.user { align-self: flex-end; background: #e2eff9; }
 .message.assistant { align-self: flex-start; background: #fff; border: 1px solid #dfebf4; }
+.message.partial { width: fit-content; margin-top: 10px; background: #eff6fb; }
 form { min-width: 0; display: grid; gap: 7px; }
+#recovery { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 5px; }
+#recovery button { min-height: 29px; padding: 3px 8px; font-size: 12px; }
 textarea {
   display: block;
   width: 100%;
