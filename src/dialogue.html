@@ -7,9 +7,13 @@
   <title>しずくとの会話</title>
   <link rel="stylesheet" href="dialogue.css">
 </head>
-<body>
+<body data-dialogue-view="compact">
+  <main id="dialogue-card" aria-label="しずくとの会話">
   <header>
     <div class="identity"><h1>月白しずく</h1><span id="provider-status" class="demo">お試し・AI未接続</span></div>
+    <button id="quick-voice" class="mini-button compact-only" type="button" aria-label="声で返す" aria-pressed="false" disabled>声</button>
+    <button id="caption-toggle" class="mini-button compact-only" type="button" aria-pressed="false" hidden>字幕</button>
+    <button id="dialogue-view" class="mini-button" type="button" aria-expanded="false" aria-controls="conversation-shell">会話を開く</button>
     <details id="options">
       <summary aria-label="会話の設定">···</summary>
       <div class="options-panel">
@@ -53,7 +57,8 @@
     </details>
     <button id="close" class="icon-button" type="button" aria-label="会話を閉じる">×</button>
   </header>
-  <div class="conversation-shell">
+  <p id="compact-caption" class="compact-only" aria-live="polite" aria-atomic="true" hidden></p>
+  <div id="conversation-shell" class="conversation-shell">
     <section class="conversation" aria-label="会話" tabindex="-1">
       <p id="empty">うん、ここにいるよ。</p>
       <div id="messages" role="log" aria-label="会話の履歴" aria-live="polite" aria-relevant="additions text"></div>
@@ -68,15 +73,18 @@
       <button id="core-reconnect" type="button" hidden>つなぎ直す</button>
       <button id="restore-draft" type="button" hidden>前の入力を戻す</button>
     </div>
-    <label class="sr-only" for="message">話しかける</label>
-    <textarea id="message" aria-label="話しかける" placeholder="話しかける…" rows="2" maxlength="1000" enterkeyhint="send" spellcheck="false"></textarea>
+    <div class="compose-row">
+      <label class="sr-only" for="message">話しかける</label>
+      <textarea id="message" aria-label="話しかける" placeholder="話しかける…" rows="2" maxlength="1000" enterkeyhint="send" spellcheck="false"></textarea>
+      <button id="send" type="submit" disabled>送る</button>
+    </div>
     <p id="transmission" hidden>入力と直近の会話をOpenAIへ送ります。</p>
     <div class="composer-actions">
       <span id="pending" role="status" aria-live="polite"></span>
       <button id="cancel" type="button" hidden>中止</button>
-      <button id="send" type="submit" disabled>送る</button>
     </div>
   </form>
+  </main>
   <script type="module" src="dialogue.js"></script>
 </body>
 </html>

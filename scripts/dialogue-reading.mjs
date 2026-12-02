@@ -65,7 +65,10 @@ try {
   const opened = app.waitForEvent('window');
   await main(() => __shizuku.action('call'));
   chat = await opened; chat.setDefaultTimeout(8000);
-  await chat.waitForSelector('#message'); await waitState('idle', 0); await processes();
+  await chat.waitForSelector('#message');
+  await chat.locator('#dialogue-view').click();
+  await chat.waitForSelector('body[data-dialogue-view="full"] .conversation');
+  await waitState('idle', 0); await processes();
   assert.equal(await chat.locator('#latest').isHidden(), true);
   // Fixture history: 19 completed turns plus one cancelled input. The next
   // pending input fills the 40-message display; its reply then prunes a pair.

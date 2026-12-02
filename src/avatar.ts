@@ -6,13 +6,17 @@ import {
 import { GLTFLoader, type GLTFParser } from 'three/addons/loaders/GLTFLoader.js';
 import { VRMHumanBoneName, VRMLoaderPlugin, VRMUtils, type VRM } from '@pixiv/three-vrm';
 import { rgbaToShape } from './move-policy.mjs';
-import { CALL_RESPONSE_MS, callExpression, sampleCallResponse } from './call-response.mjs';
+import { CALL_RESPONSE_MS, TOUCH_RESPONSE_MS, callExpression, sampleCallResponse, sampleTouchResponse } from './call-response.mjs';
 import { CORE_REACTION_MS, sampleCoreReaction, type DesktopReaction } from './core-performance.mjs';
 import { ModelImages, trackModelImages, type TextureQuality } from './model-images';
 import { STANDING_POSE, SITTING_POSE, POSTURE_TRANSITION_MS, postureEase } from './posture.mjs';
+import { dialoguePose, idlePose, PHASE_LIMIT_MS, REST, type AttentionSide, type PresencePose } from './presence-motion';
+import type { DialoguePresentation } from './dialogue-window';
 
 export type Posture = 'standing' | 'sitting';
 export type MouthVowel = 'aa' | 'ih' | 'ou' | 'ee' | 'oh';
+type ReactionKind = 'call' | 'reply' | 'touch';
+type PointerGaze = { x: number; y: number };
 const MOUTH_VOWELS: readonly MouthVowel[] = ['aa', 'ih', 'ou', 'ee', 'oh'];
 
 export interface AvatarDiagnostics {
@@ -27,8 +31,15 @@ export interface AvatarDiagnostics {
   reducedMotion: boolean;
   moving: boolean;
   reacting: boolean;
+  reactionKind: ReactionKind | null;
   reactionProgress: number;
   coreGesture: DesktopReaction['gesture'] | null;
+  dialoguePhase: DialoguePresentation['phase'];
+  attentionSide: AttentionSide | null;
+  pointerAttention: boolean;
+  pointerGazeX: number;
+  pointerGazeY: number;
+  touchReady: boolean;
   mouthVowel: MouthVowel | null;
   mouthWeight: number;
   mouthWeights: Record<MouthVowel, number>;
@@ -60,6 +71,10 @@ export class Avatar {
   private readonly bones = new Map<string, BoneBinding>();
   private readonly euler = new Euler(0, 0, 0, 'YXZ');
   private readonly rotation = new Quaternion();
+  private readonly gazeTarget = new Object3D();
+  private readonly idleOffsets: PresencePose = [...REST];
+  private readonly attentionOffsets: PresencePose = [...REST];
+  private pointerTarget: PointerGaze | null = null;
   private readonly motion = matchMedia('(prefers-reduced-motion: reduce)');
   private vrm: VRM | null = null;
   private modelImages: ModelImages | null = null;
@@ -67,9 +82,13 @@ export class Avatar {
   private reactionTimer: ReturnType<typeof setTimeout> | null = null;
   private mouthTimer: ReturnType<typeof setTimeout> | null = null;
   private reactionStarted: number | null = null;
+  private callFacing: AttentionSide | null = null;
+  private phaseTimer: ReturnType<typeof setTimeout> | null = null;
   private reactionExpression: string | null = null;
   private readonly reactionNames = new Set<string>();
   private localCallFace: string | null = null;
+  private relaxedRest: number | null = null;
+  private relaxedMix = 0;
   private replyReaction: DesktopReaction | null = null;
   private reactionExpressionRest = 0;
   private visible = true;
@@ -102,7 +121,8 @@ export class Avatar {
   public readonly diagnostics: AvatarDiagnostics = {
     quiet: false, facing: 'right', changingFacing: false, seatAnchor: null,
     loaded: false, visible: true, animating: false, contextLost: false, reducedMotion: false, moving: false,
-    reacting: false, reactionProgress: 0, coreGesture: null,
+    reacting: false, reactionKind: null, reactionProgress: 0, coreGesture: null,
+    dialoguePhase: 'idle', attentionSide: null, pointerAttention: false, pointerGazeX: 0, pointerGazeY: 0, touchReady: false,
     mouthVowel: null, mouthWeight: 0, mouthWeights: { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 },
     posture: 'standing', postureBlend: 0, changingPosture: false,
     renderedFrames: 0, fps: 0, modelName: null, triangles: 0, drawCalls: 0,
@@ -184,6 +204,7 @@ export class Avatar {
       const expressions = Object.keys(vrm.expressionManager?.expressionMap ?? {});
       this.localCallFace = callExpression(expressions);
       for (const name of ['happy', 'relaxed']) if (expressions.includes(name)) this.reactionNames.add(name);
+      this.relaxedRest = this.reactionNames.has('relaxed') ? vrm.expressionManager?.getValue('relaxed') ?? 0 : null;
       this.blinkNames = expressions.includes('blink') ? ['blink']
         : expressions.filter(name => name === 'blinkLeft' || name === 'blinkRight');
       if (this.hasContext()) vrm.update(0);
@@ -191,6 +212,7 @@ export class Avatar {
       // bounds; animation, expressions and spring simulation wait for recovery.
       else vrm.humanoid.update();
       this.framePosture();
+      if (vrm.lookAt && this.bones.has(VRMHumanBoneName.Head)) vrm.lookAt.target = this.gazeTarget;
       const meta = vrm.meta as unknown as Record<string, unknown>;
       const name = meta.name ?? meta.title;
       this.diagnostics.modelName = typeof name === 'string' ? name : 'VRM';
@@ -210,6 +232,8 @@ export class Avatar {
   public clear(): void {
     this.loadVersion += 1;
     this.pause();
+    this.resetDialogue();
+    this.clearPointerGaze();
     this.cancelReaction();
     this.clearMouth();
     this.moving = false;
@@ -224,6 +248,8 @@ export class Avatar {
     this.bones.clear();
     this.blinkNames = [];
     this.localCallFace = null;
+    this.relaxedRest = null;
+    this.relaxedMix = 0;
     this.reactionNames.clear();
     this.elapsed = 0;
     this.finishPosture();
@@ -260,6 +286,8 @@ export class Avatar {
     }
     else {
       this.pause();
+      this.resetDialogue();
+      this.clearPointerGaze();
       this.cancelReaction();
       this.clearMouth();
       this.finishPosture();
@@ -338,6 +366,7 @@ export class Avatar {
       this.needsFraming = true;
     }
     this.quiet = quiet;
+    if (quiet) this.clearPointerGaze();
     this.diagnostics.quiet = quiet;
     this.diagnostics.facing = facing;
     if (this.still() || !this.visible || !this.vrm) { this.finishPosture(); this.finishFacing(); }
@@ -390,33 +419,83 @@ export class Avatar {
   }
 
   /** Accept one short response; repeated calls never queue or prolong it. */
-  public call(): boolean {
-    return this.startReaction(null);
+  public call(facing?: AttentionSide): boolean {
+    if (this.diagnostics.dialoguePhase !== 'idle' || !this.startReaction(null, 'call')) return false;
+    this.callFacing = facing ?? null;
+    this.diagnostics.attentionSide = this.callFacing;
+    return true;
   }
 
-  public presentCoreReaction(reaction: DesktopReaction): boolean {
-    return this.startReaction(reaction);
+  public touch(): void {
+    if (!this.still() && this.diagnostics.dialoguePhase === 'idle') this.startReaction(null, 'touch');
   }
 
-  public clearCoreReaction(): void {
-    if (!this.replyReaction) return;
+  public setPointerGaze(target: PointerGaze | null): void {
+    this.pointerTarget = this.visible && !this.still() && !this.moving && !this.contextLost && this.vrm ? target : null;
+  }
+
+  private clearPointerGaze(): void {
+    this.pointerTarget = null;
+    this.diagnostics.pointerAttention = false;
+    this.diagnostics.pointerGazeX = 0;
+    this.diagnostics.pointerGazeY = 0;
+  }
+
+  public setDialoguePresentation(state: DialoguePresentation): void {
+    if (state.phase === 'idle') {
+      const hadReaction = this.reactionStarted !== null;
+      this.resetDialogue(false);
+      this.cancelReaction();
+      if (hadReaction && this.hasContext() && this.visible && !this.moving && this.vrm && this.still()) {
+        this.vrm.expressionManager?.update();
+        this.renderCurrentFrame();
+      }
+      return;
+    }
+    if (!this.hasContext() || !this.visible || this.moving || !this.vrm) return;
+    if (state.phase === this.diagnostics.dialoguePhase) {
+      if (state.phase === 'listening') this.scheduleDialogueExpiry(state.phase);
+      return;
+    }
+    this.resetDialogue(false);
+    const hadReaction = this.reactionStarted !== null;
     this.cancelReaction();
-    if (this.hasContext() && this.visible && !this.moving && this.vrm && this.still()) {
+    this.diagnostics.dialoguePhase = state.phase;
+    this.diagnostics.attentionSide = state.facing ?? null;
+    this.scheduleDialogueExpiry(state.phase);
+    const renderedReaction = state.reaction && this.startReaction(state.reaction, 'reply');
+    if (hadReaction && !renderedReaction && this.still()) {
       this.vrm.expressionManager?.update();
       this.renderCurrentFrame();
     }
   }
 
-  private startReaction(cue: DesktopReaction | null): boolean {
+  private scheduleDialogueExpiry(phase: Exclude<DialoguePresentation['phase'], 'idle'>): void {
+    if (this.phaseTimer !== null) clearTimeout(this.phaseTimer);
+    this.phaseTimer = setTimeout(() => this.resetDialogue(false), PHASE_LIMIT_MS[phase]);
+  }
+
+  private resetDialogue(resetPose = true): void {
+    if (this.phaseTimer !== null) clearTimeout(this.phaseTimer);
+    this.phaseTimer = null;
+    this.diagnostics.dialoguePhase = 'idle';
+    this.diagnostics.attentionSide = null;
+    if (resetPose) this.attentionOffsets.fill(0);
+  }
+
+  private startReaction(cue: DesktopReaction | null, kind: ReactionKind): boolean {
     if (!this.hasContext() || !this.visible || this.moving || !this.vrm || this.reactionStarted !== null) return false;
-    const face = cue ? this.reactionNames.has(cue.face) ? cue.face : null : this.localCallFace;
+    const face = cue ? this.reactionNames.has(cue.face) ? cue.face : null
+      : kind === 'touch' && this.reactionNames.has('relaxed') ? 'relaxed' : this.localCallFace;
     if (cue && (this.still() || cue.motion === 0) && !face) return false;
+    this.setRelaxedFace(0);
     this.reactionExpression = face;
     this.replyReaction = cue;
     this.reactionExpressionRest = this.reactionExpression
       ? this.vrm.expressionManager?.getValue(this.reactionExpression) ?? 0 : 0;
     this.reactionStarted = performance.now();
     this.diagnostics.reacting = true;
+    this.diagnostics.reactionKind = kind;
     this.diagnostics.coreGesture = cue?.gesture ?? null;
     this.diagnostics.reactionProgress = 0;
     if (this.still()) {
@@ -431,7 +510,7 @@ export class Avatar {
         if (!this.hasContext() || !this.visible || this.moving || !this.vrm) return;
         this.vrm.expressionManager?.update();
         this.renderCurrentFrame();
-      }, cue ? CORE_REACTION_MS : CALL_RESPONSE_MS);
+      }, cue ? CORE_REACTION_MS : kind === 'touch' ? TOUCH_RESPONSE_MS : CALL_RESPONSE_MS);
     } else this.resume();
     return true;
   }
@@ -465,6 +544,8 @@ export class Avatar {
     this.pause();
     // Cancel pending work without updating the frozen bones/morph targets. The
     // snapshot below keeps matching the exact displayed pose throughout dragging.
+    this.resetDialogue();
+    this.clearPointerGaze();
     this.cancelReaction();
     this.moving = true;
     this.diagnostics.moving = true;
@@ -521,6 +602,8 @@ export class Avatar {
     this.contextLost = true;
     this.diagnostics.contextLost = true;
     this.pause();
+    this.resetDialogue();
+    this.clearPointerGaze();
     this.cancelReaction();
     this.clearMouth();
     this.moving = false;
@@ -546,6 +629,7 @@ export class Avatar {
   private readonly onMotionChanged = (): void => {
     this.diagnostics.reducedMotion = this.motion.matches;
     this.pause();
+    if (this.still()) this.clearPointerGaze();
     this.cancelReaction();
     if (this.still()) { this.finishPosture(); this.finishFacing(); }
     this.resume();
@@ -603,7 +687,10 @@ export class Avatar {
     this.reactionStarted = null;
     this.reactionExpression = null;
     this.replyReaction = null;
+    if (this.callFacing && this.diagnostics.dialoguePhase === 'idle') this.diagnostics.attentionSide = null;
+    this.callFacing = null;
     this.diagnostics.reacting = false;
+    this.diagnostics.reactionKind = null;
     this.diagnostics.coreGesture = null;
     this.diagnostics.reactionProgress = completed ? 1 : 0;
   }
@@ -650,27 +737,73 @@ export class Avatar {
     let turn = 0;
     let tilt = 0;
     let chest = 0;
+    let callAttention = 0;
     if (this.reactionStarted !== null && !this.still()) {
       const timeInReaction = performance.now() - this.reactionStarted;
       const reaction = this.replyReaction ? sampleCoreReaction(this.replyReaction, timeInReaction)
-        : { ...sampleCallResponse(timeInReaction), chest: 0 };
+        : { ...(this.diagnostics.reactionKind === 'touch' ? sampleTouchResponse(timeInReaction) : sampleCallResponse(timeInReaction)), chest: 0 };
       this.diagnostics.reactionProgress = reaction.progress;
       ({ nod, turn, tilt, chest } = reaction);
+      if (!this.replyReaction && this.callFacing) {
+        const direction = this.callFacing === 'left' ? -1 : 1;
+        const approach = postureEase(Math.min(1, reaction.progress / .14));
+        const release = postureEase(Math.min(1, (1 - reaction.progress) / .53));
+        callAttention = direction * approach * release;
+      }
       this.applyReactionExpression(reaction.expression);
       if (reaction.done) this.cancelReaction(true);
     }
-    this.pose(VRMHumanBoneName.Head, Math.sin(time * 0.53) * 0.008 + nod,
-      -this.facingMix * (0.07 + this.postureMix * 0.2) + Math.sin(time * 0.23) * 0.025 + turn, Math.sin(time * 0.31) * 0.012 + tilt);
-    this.pose(VRMHumanBoneName.Chest, Math.sin(time * 1.35) * 0.004 + chest, 0, 0);
-    const blinkPhase = (time + 1.8) % 5.6;
-    const blink = !this.still() && blinkPhase < 0.18
-      ? Math.sin(blinkPhase / 0.18 * Math.PI) : 0;
+    const still = this.still();
+    const phase = this.diagnostics.dialoguePhase;
+    const blink = still ? 0 : idlePose(time, this.idleOffsets);
+    const idle = still ? REST : this.idleOffsets;
+    const nearPointer = !still && phase === 'idle' && this.reactionStarted === null ? this.pointerTarget : null;
+    const pointerBlend = still ? 1 : 1 - Math.exp(-delta * (nearPointer ? 7.5 : 11));
+    this.diagnostics.pointerAttention = nearPointer !== null;
+    this.diagnostics.pointerGazeX += ((nearPointer?.x ?? 0) - this.diagnostics.pointerGazeX) * pointerBlend;
+    this.diagnostics.pointerGazeY += ((nearPointer?.y ?? 0) - this.diagnostics.pointerGazeY) * pointerBlend;
+    // Small local gaze, relinquished at once to explicit interaction. Keep the
+    // head follow muted and use the VRM's eye target wherever supported.
+    const mouseX = phase === 'idle' && this.reactionStarted === null ? this.diagnostics.pointerGazeX : 0;
+    // Window coordinates increase down, while the VRM gaze target uses up.
+    const mouseY = phase === 'idle' && this.reactionStarted === null ? -this.diagnostics.pointerGazeY : 0;
+    const drift = phase === 'idle' ? 1 - Math.max(Math.abs(callAttention), (nearPointer ? .55 : 0)) : .16;
+    const target = dialoguePose(phase, this.diagnostics.attentionSide, this.diagnostics.mouthWeight);
+    // Adaptive smooths state-dependent gaze offsets independently of framing.
+    // Apply the same damping while leaving the legs and seat anchor alone.
+    const blend = still ? 1 : 1 - Math.exp(-delta * 10);
+    for (let i = 0; i < target.length; i++) this.attentionOffsets[i] += ((still ? 0 : target[i]) - this.attentionOffsets[i]) * blend;
+    const [pitch, yaw, roll, lean, gazeX, gazeY] = this.attentionOffsets;
+    this.pose(VRMHumanBoneName.Head, idle[0] * drift + pitch + nod - .075 * mouseY,
+      -this.facingMix * (0.07 + this.postureMix * 0.2) + idle[1] * drift + yaw + turn + .15 * callAttention + .12 * mouseX,
+      idle[2] * drift + roll + tilt);
+    this.pose(VRMHumanBoneName.Chest, idle[3] * drift + lean + chest + .026 * Math.abs(callAttention), 0, 0);
+    this.updateGaze(idle[4] * drift + gazeX + .15 * callAttention + .26 * mouseX, idle[5] * drift + gazeY + .17 * mouseY);
+    if (this.reactionStarted === null) {
+      const expression = !still && (phase === 'listening' || phase === 'responding' || phase === 'speaking') ? .08 : 0;
+      this.setRelaxedFace(this.relaxedMix + (expression - this.relaxedMix) * blend);
+    }
     for (const name of this.blinkNames) vrm.expressionManager?.setValue(name, blink);
     vrm.update(delta);
     // Precise skin bounds are measured only while changing pose (about 700 ms),
     // never in the steady idle loop. This keeps bent knees/feet inside the canvas.
     if (this.needsFraming) this.framePosture();
     return this.renderCurrentFrame();
+  }
+
+  private updateGaze(x: number, y: number): void {
+    const head = this.bones.get(VRMHumanBoneName.Head)?.node;
+    if (!head || !this.vrm?.lookAt) return;
+    head.getWorldPosition(this.gazeTarget.position);
+    this.gazeTarget.position.x += this.standingHeight * x;
+    this.gazeTarget.position.y += this.standingHeight * y;
+    this.gazeTarget.position.z += this.standingHeight * 1.4;
+  }
+
+  private setRelaxedFace(amount: number): void {
+    if (this.relaxedRest === null) return;
+    this.relaxedMix = amount < .001 ? 0 : amount;
+    this.vrm?.expressionManager?.setValue('relaxed', this.relaxedRest + (1 - this.relaxedRest) * this.relaxedMix);
   }
 
   private renderCurrentFrame(): boolean {

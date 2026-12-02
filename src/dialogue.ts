@@ -3,6 +3,8 @@ import { recoveredDraftPlacement, submittedDraftOutcome } from './dialogue-draft
 import type { CoreProvider, SharedMemory } from './adaptive-core.mjs';
 import type { DialogueProvider } from './dialogue-session.mjs';
 
+type DialogueView = 'compact' | 'full';
+
 interface DialogueSnapshot {
   status: 'idle' | 'pending' | 'error';
   messages: Array<{ id: string; role: 'user' | 'assistant'; text: string }>;
@@ -20,6 +22,7 @@ interface DialogueSnapshot {
 
 interface DialogueBridge {
   getState(): Promise<DialogueSnapshot>;
+  setLayout(view: DialogueView, contentHeight: number): Promise<boolean>;
   onChanged(callback: (snapshot: DialogueSnapshot) => void): () => void;
   send(text: string): Promise<boolean>;
   setProvider(provider: DialogueProvider): Promise<boolean>;
@@ -33,6 +36,7 @@ interface DialogueBridge {
   setVoice(enabled: boolean): Promise<boolean>;
   stopVoice(): Promise<void>;
   manualActivity(): Promise<void>;
+  composerActivity(active: boolean): Promise<void>;
   setInitiative(kind: 'display' | 'speak' | 'model', enabled: boolean): Promise<boolean>;
   voicePermit(id: number): Promise<number>;
   voiceSilent(id: number): Promise<boolean>;
@@ -43,6 +47,11 @@ interface DialogueBridge {
 }
 
 const bridge = (window as unknown as { dialogue: DialogueBridge }).dialogue;
+const card = document.querySelector<HTMLElement>('#dialogue-card')!;
+const viewButton = document.querySelector<HTMLButtonElement>('#dialogue-view')!;
+const quickVoice = document.querySelector<HTMLButtonElement>('#quick-voice')!;
+const captionToggle = document.querySelector<HTMLButtonElement>('#caption-toggle')!;
+const compactCaption = document.querySelector<HTMLElement>('#compact-caption')!;
 const conversation = document.querySelector<HTMLElement>('.conversation')!;
 const messages = document.querySelector<HTMLElement>('#messages')!;
 const partial = document.querySelector<HTMLElement>('#partial')!;
@@ -106,6 +115,11 @@ let submitting = false;
 let changing = false;
 let composing = false;
 let disposed = false;
+let view: DialogueView = 'compact';
+let layoutRequest = '';
+let captionsEnabled = false;
+let fallbackReplyId: string | null = null;
+let historyScroll: number | null = null;
 let operationError = '';
 let renderedMessages: DialogueSnapshot['messages'] = [];
 let scrollForSend = false;
@@ -142,8 +156,58 @@ function nearLatest(): boolean {
 }
 
 function updateLatest(): void {
+  if (view !== 'full') return;
   if (nearLatest()) unreadReply = false;
   latest.hidden = !unreadReply;
+}
+
+function updateCompactLayout(): void {
+  if (disposed) return;
+  const height = view === 'compact' ? Math.min(2000, Math.ceil(card.getBoundingClientRect().height)) : 0;
+  // Page zoom can change the device scale without changing the CSS height.
+  const key = `${view}:${height}:${window.devicePixelRatio}`;
+  if (layoutRequest === key) return;
+  layoutRequest = key;
+  void bridge.setLayout(view, height).catch(() => {});
+}
+
+function setView(next: DialogueView): void {
+  if (disposed || composing || view === next) return;
+  if (next === 'compact') {
+    historyScroll = nearLatest() ? null : conversation.scrollTop;
+    options.open = false;
+  }
+  view = next;
+  document.body.dataset.dialogueView = view;
+  viewButton.textContent = next === 'full' ? '小さくする' : '会話を開く';
+  viewButton.setAttribute('aria-expanded', String(next === 'full'));
+  render();
+  updateCompactLayout();
+  if (next === 'full') {
+    conversation.scrollTop = historyScroll ?? conversation.scrollHeight;
+    updateLatest();
+  }
+}
+
+function lastReply(): DialogueSnapshot['messages'][number] | undefined {
+  const rows = snapshot?.messages ?? [];
+  for (let index = rows.length - 1; index >= 0; index--) {
+    if (rows[index].role === 'assistant') return rows[index];
+  }
+}
+
+function renderCaption(waiting: boolean): void {
+  if (view !== 'compact') return;
+  const reply = lastReply();
+  if (reply && snapshot?.voice?.status === 'error') fallbackReplyId = reply.id;
+  const show = !!reply && !waiting && (!snapshot?.voice?.enabled || captionsEnabled || fallbackReplyId === reply.id);
+  const text = show ? reply.text : '';
+  if (compactCaption.textContent !== text) {
+    compactCaption.textContent = text;
+    compactCaption.scrollTop = 0;
+  }
+  compactCaption.hidden = !show;
+  compactCaption.tabIndex = show && compactCaption.scrollHeight > compactCaption.clientHeight ? 0 : -1;
 }
 
 function render(): void {
@@ -201,6 +265,12 @@ function render(): void {
   recovery.hidden = reconnectCore.hidden && restoreDraft.hidden;
   voiceToggle.checked = snapshot?.voice?.enabled ?? false;
   voiceToggle.disabled = !snapshot || submitting || changing || composing || (waiting && !voiceToggle.checked);
+  quickVoice.disabled = voiceToggle.disabled;
+  quickVoice.setAttribute('aria-pressed', String(voiceToggle.checked));
+  captionToggle.hidden = !voiceToggle.checked;
+  captionToggle.setAttribute('aria-pressed', String(captionsEnabled));
+  viewButton.disabled = composing;
+  renderCaption(waiting);
   voiceLane.hidden = !snapshot?.core.coordinatedVoice;
   const initiative = snapshot?.initiative;
   initiativeSettings.hidden = !initiative?.available;
@@ -230,7 +300,8 @@ function render(): void {
     return candidate?.id === message.id && candidate.role === message.role && candidate.text === message.text;
   });
   if (!unchanged) {
-    const followLatest = scrollForSend || nearLatest();
+    if (scrollForSend) historyScroll = null;
+    const followLatest = scrollForSend || (view === 'full' ? nearLatest() : historyScroll === null);
     const previousIds = new Set(renderedMessages.map(message => message.id));
     if (followLatest || next.length === 0) unreadReply = false;
     else if (next.some(message => message.role === 'assistant' && !previousIds.has(message.id))) unreadReply = true;
@@ -362,11 +433,14 @@ async function changeConversation(action: 'cancel' | 'clear'): Promise<void> {
   submitting = false;
   operationError = '';
   playback.stop();
+  if (action === 'cancel' && snapshot?.voice?.status !== 'idle') fallbackReplyId = lastReply()?.id ?? null;
   if (action === 'clear') {
     input.value = '';
     draftVersion++;
     recoveredDraft = null;
     draftReceipt = null;
+    fallbackReplyId = null;
+    historyScroll = null;
     options.open = false;
   }
   render();
@@ -413,6 +487,8 @@ async function changeProvider(value = provider.value): Promise<void> {
     const accepted = await bridge.setProvider(value);
     if (disposed || version !== operationVersion) return;
     if (accepted) {
+      fallbackReplyId = null;
+      historyScroll = null;
       if (!keepDraft && previous !== value) {
         input.value = ''; draftVersion++; recoveredDraft = null;
       } else if (draftReceipt && submittedDraftOutcome(snapshot, draftReceipt) !== 'complete') {
@@ -441,9 +517,9 @@ async function changeProvider(value = provider.value): Promise<void> {
   }
 }
 
-async function changeVoice(): Promise<void> {
-  const enabled = voiceToggle.checked;
+async function changeVoice(enabled = voiceToggle.checked): Promise<void> {
   if (disposed || changing || composing) return;
+  if (enabled && !snapshot?.voice.enabled) fallbackReplyId = lastReply()?.id ?? null;
   sendFocusController?.abort(); sendFocusController = null;
   const version = ++operationVersion;
   changing = true; operationError = '';
@@ -457,19 +533,36 @@ async function changeVoice(): Promise<void> {
   }
 }
 
+let lastComposerReport = -Infinity;
+function reportComposer(active: boolean): void {
+  if (disposed) return;
+  const now = performance.now();
+  if (active && (!document.hasFocus() || document.activeElement !== input || now - lastComposerReport < 800)) return;
+  lastComposerReport = active ? now : -Infinity;
+  void bridge.composerActivity(active).catch(() => {});
+}
+
+input.addEventListener('focus', () => reportComposer(true));
+input.addEventListener('blur', () => reportComposer(false));
+window.addEventListener('focus', () => reportComposer(true));
+window.addEventListener('blur', () => reportComposer(false));
 input.addEventListener('input', event => {
   draftVersion++; render();
-  if (event.isTrusted && snapshot?.core.coordinatedVoice) void bridge.manualActivity().catch(() => {});
+  if (event.isTrusted) {
+    reportComposer(true);
+    if (snapshot?.core.coordinatedVoice) void bridge.manualActivity().catch(() => {});
+  }
 });
 conversation.addEventListener('scroll', updateLatest, { passive: true });
 window.addEventListener('resize', updateLatest);
+window.addEventListener('resize', updateCompactLayout);
 latest.addEventListener('click', () => {
   conversation.scrollTop = conversation.scrollHeight;
   if (document.hasFocus() && document.activeElement === latest) conversation.focus({ preventScroll: true });
   unreadReply = false;
   updateLatest();
 });
-input.addEventListener('compositionstart', () => { composing = true; render(); });
+input.addEventListener('compositionstart', event => { if (event.isTrusted) reportComposer(true); composing = true; render(); });
 input.addEventListener('compositionend', () => { composing = false; render(); });
 input.addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing || composing || event.keyCode === 229) return;
@@ -495,6 +588,13 @@ restoreDraft.addEventListener('click', () => {
   render();
 });
 voiceToggle.addEventListener('change', () => { void changeVoice(); });
+quickVoice.addEventListener('click', () => { void changeVoice(!voiceToggle.checked); });
+captionToggle.addEventListener('click', () => { captionsEnabled = !captionsEnabled; render(); });
+viewButton.addEventListener('click', () => { setView(view === 'compact' ? 'full' : 'compact'); });
+options.querySelector(':scope > summary')?.addEventListener('click', event => { if (composing) event.preventDefault(); });
+options.addEventListener('toggle', () => { if (options.open) setView('full'); });
+const layoutObserver = new ResizeObserver(updateCompactLayout);
+layoutObserver.observe(card);
 for (const kind of ['display', 'speak', 'model'] as const) {
   initiativeToggles[kind].addEventListener('change', event => {
     if (!event.isTrusted) return;
@@ -625,6 +725,7 @@ const unsubscribeSpeechStop = bridge.onSpeechStop((id, confirm) => {
 });
 window.addEventListener('unload', () => {
   disposed = true;
+  layoutObserver.disconnect();
   sendFocusController?.abort(); sendFocusController = null;
   requestVersion++;
   operationVersion++;

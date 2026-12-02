@@ -75,7 +75,7 @@ async function holdControlsReady() {
     const original = BrowserWindow.prototype.once;
     globalThis.__releaseControlsReady = null;
     BrowserWindow.prototype.once = function(name, callback) {
-      if (name === 'ready-to-show' && this.getTitle() === 'しずく') {
+      if (name === 'ready-to-show' && this.getTitle() === 'しずくの設定') {
         return original.call(this, name, (...args) => {
           globalThis.__releaseControlsReady = () => callback.apply(this, args);
         });

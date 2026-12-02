@@ -124,6 +124,8 @@ try {
   await avatar.waitForFunction(() => window.__diagnostics?.loaded);
   await open();
   assert.equal(await main(() => __shizuku.dialogue().isFocused()), false);
+  assert.equal(await chat.locator('body').getAttribute('data-dialogue-view'), 'compact');
+  assert.equal(await chat.locator('#conversation-shell').isHidden(), true);
   assert.equal(await chat.evaluate(() => typeof window.require), 'undefined');
   assert.equal(await chat.evaluate(() => typeof window.companion), 'undefined');
   assert.equal(await chat.evaluate(() => typeof window.process), 'undefined');
@@ -151,11 +153,25 @@ try {
   assert.equal(await chat.locator('#messages img').count(), 0);
   assert.match(await chat.locator('#messages').innerText(), /<img/);
   assert.match((await state()).messages[1].text, /呼んでくれてありがとう/);
+  await chat.waitForSelector('#compact-caption');
+  assert.match(await chat.locator('#compact-caption').innerText(), /呼んでくれてありがとう/);
   await chat.screenshot({ path: path.join(directory, 'local-conversation.png') });
   checks.push('Repeated calls reuse one chat and recover an offscreen placement; local greeting works and markup is displayed as text. Clicking send in the focused test chat returns its caret to the composer after acceptance.');
 
   const rememberedMessages = (await state()).messages;
   await chat.locator('#message').fill('まだ送っていない一言');
+  await chat.locator('#dialogue-view').click();
+  await chat.waitForSelector('body[data-dialogue-view="full"] .conversation');
+  await waitFor(async () => (await main(() => __shizuku.dialogue().getBounds())).height > bounds.chat.height, 'Expanded window is taller');
+  assert.equal(await main(() => __shizuku.dialogue().id), id);
+  assert.equal(await chat.locator('#message').inputValue(), 'まだ送っていない一言');
+  assert.deepEqual((await state()).messages, rememberedMessages);
+  await chat.locator('#dialogue-view').click();
+  await chat.waitForSelector('body[data-dialogue-view="compact"] #compact-caption');
+  assert.equal(await chat.locator('#message').inputValue(), 'まだ送っていない一言');
+  assert.deepEqual((await state()).messages, rememberedMessages);
+  await chat.screenshot({ path: path.join(directory, 'compact-reply.png') });
+  checks.push('Voice-off reply is visible in compact mode, and expanding/collapsing preserves window identity, history, draft and response text.');
   await chat.locator('#options > summary').click();
   await chat.locator('#provider').focus();
   await chat.locator('#provider').press('Escape');

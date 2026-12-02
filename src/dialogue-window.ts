@@ -9,15 +9,29 @@ import { CoreError, coreReplyTimeoutMs, type CoreBinding, type SpeechGuidance, t
 import { DialogueReplyError } from './dialogue-error.mjs';
 import type { DesktopReaction } from './core-performance.mjs';
 import { INITIATIVE_OFF, initiativeOptions, type InitiativeDecision, type InitiativePrefs } from './desktop-initiative.mjs';
+import { PHASE_LIMIT_MS } from './presence-motion';
+import { dialogueBounds } from './dialogue-layout.mjs';
 
 type Reply = (text: string, context: { signal: AbortSignal; history: unknown[] }) => Promise<string>;
+type DialogueView = 'compact' | 'full';
+const COMPACT_WIDTH = 366;
+const COMPACT_MIN_HEIGHT = 92;
+const COMPACT_MAX_HEIGHT = 298;
+const FULL_SIZE = { width: 424, height: 486 };
 export type DialogueConnection = { available: boolean; model: string; reply: Reply };
+export type DialoguePresentation = {
+  phase: 'idle' | 'listening' | 'thinking' | 'responding' | 'speaking' | 'settling';
+  reaction: DesktopReaction | null;
+  facing?: 'left' | 'right';
+  expires: number;
+};
 export type SpeechSynthesizer = (text: string, context: {
   signal: AbortSignal; guidance?: SpeechGuidance | null;
 }) => Promise<Omit<import('./voice-playback.mjs').VoicePacket, 'id'>>;
 type Options = {
   url: string; preload: string; icon: NativeImage;
   area: () => Rectangle; anchor: () => Rectangle; canOpen: () => boolean;
+  canPresent: () => boolean;
   canInitiate?: () => boolean;
   secure: (win: BrowserWindow) => void;
   getReply?: () => Reply | undefined;
@@ -25,8 +39,7 @@ type Options = {
   adaptiveCore?: ReturnType<typeof createAdaptiveCore>;
   coreCoordinationRequired?: boolean;
   openMemorySettings?: (target: string) => Promise<void>;
-  onReply?: (provider: import('./dialogue-session.mjs').DialogueProvider, reaction: DesktopReaction | null) => void;
-  onCancelPresentation?: () => void;
+  onPresentation?: (presentation: DialoguePresentation) => void;
   getSpeech?: () => SpeechSynthesizer;
   getSpeechStream?: () => ReturnType<typeof import('./voicevox-speech.mjs').createVoicevoxSpeech>['stream'];
   voiceMetrics?: boolean;
@@ -40,6 +53,7 @@ type InitiativeJob = { core: CoreSession; decision: InitiativeDecision; controll
 // model-file access or desktop actions, and an old window cannot affect a new one.
 export class DialogueWindowController {
   private win: BrowserWindow | null = null;
+  private view: DialogueView = 'compact';
   private session: ReturnType<typeof createDialogueSession> | null = null;
   private provider: import('./dialogue-session.mjs').DialogueProvider = 'local-demo';
   private coreBinding: CoreBinding | null = null;
@@ -57,7 +71,11 @@ export class DialogueWindowController {
   private initiativeText: string | null = null;
   private initiativeDisplayTimer: ReturnType<typeof setTimeout> | null = null;
   private lastManualAudio = -Infinity;
-  private readonly channels = ['dialogue:state', 'dialogue:send', 'dialogue:provider', 'dialogue:cancel', 'dialogue:clear', 'dialogue:close', 'dialogue:voice', 'dialogue:voice-stop', 'dialogue:voice-state', 'dialogue:voice-permit', 'dialogue:voice-silent', 'dialogue:manual-activity', 'dialogue:initiative', 'dialogue:mouth', 'dialogue:memory-list', 'dialogue:memory-save', 'dialogue:memory-use', 'dialogue:memory-manage'];
+  private phase: DialoguePresentation['phase'] = 'idle';
+  private lastPhaseAt = -Infinity;
+  private listenAfter = -Infinity;
+  private spokenPresentation: { reaction: DesktopReaction | null; started: boolean } | null = null;
+  private readonly channels = ['dialogue:state', 'dialogue:layout', 'dialogue:send', 'dialogue:provider', 'dialogue:cancel', 'dialogue:clear', 'dialogue:close', 'dialogue:voice', 'dialogue:voice-stop', 'dialogue:voice-state', 'dialogue:voice-permit', 'dialogue:voice-silent', 'dialogue:manual-activity', 'dialogue:composer', 'dialogue:initiative', 'dialogue:mouth', 'dialogue:memory-list', 'dialogue:memory-save', 'dialogue:memory-use', 'dialogue:memory-manage'];
 
   constructor(private readonly options: Options) {
     const requireOwner = (event: IpcMainInvokeEvent) => {
@@ -67,6 +85,12 @@ export class DialogueWindowController {
       }
     };
     ipcMain.handle('dialogue:state', event => { requireOwner(event); return this.snapshot(); });
+    ipcMain.handle('dialogue:layout', (event, view: unknown, contentHeight: unknown) => {
+      requireOwner(event);
+      if (!options.canOpen() || (view !== 'compact' && view !== 'full') || typeof contentHeight !== 'number'
+          || !Number.isInteger(contentHeight) || contentHeight < 0 || contentHeight > 2_000) return false;
+      return this.setView(view, contentHeight);
+    });
     ipcMain.handle('dialogue:provider', async (event, provider: unknown) => {
       requireOwner(event);
       const win = this.win;
@@ -83,9 +107,9 @@ export class DialogueWindowController {
       }
       this.interruptInitiative(false);
       this.initiativePrefs = INITIATIVE_OFF;
+      this.clearPresentation();
       this.voice?.stop();
       this.stopManualHeartbeat();
-      this.options.onCancelPresentation?.();
       this.session?.dispose();
       this.coreSession?.reset();
       this.coreBinding = selectedCore;
@@ -137,12 +161,12 @@ export class DialogueWindowController {
       if (!options.canOpen() || !this.win?.isVisible() || typeof text !== 'string' ||
           (this.provider === 'adaptive-core' && this.coreNeedsReconnect)) return false;
       const accepted = this.session?.send(text) ?? false;
-      if (accepted) { this.interruptInitiative(); this.options.onCancelPresentation?.(); this.markManualActivity(); }
+      if (accepted) { this.interruptInitiative(); this.markManualActivity(); }
       if (accepted && this.voice && ['synthesizing', 'ready', 'playing'].includes(this.voice.snapshot().status)) this.voice.stop();
       return accepted;
     });
-    ipcMain.handle('dialogue:cancel', event => { requireOwner(event); this.interruptInitiative(); this.voice?.stop(); this.options.onCancelPresentation?.(); this.session?.cancel(); });
-    ipcMain.handle('dialogue:clear', event => { requireOwner(event); this.interruptInitiative(); this.voice?.stop(); this.options.onCancelPresentation?.(); this.session?.clear(); this.coreSession?.reset(); });
+    ipcMain.handle('dialogue:cancel', event => { requireOwner(event); this.clearPresentation(); this.interruptInitiative(); this.voice?.stop(); this.session?.cancel(); });
+    ipcMain.handle('dialogue:clear', event => { requireOwner(event); this.clearPresentation(); this.interruptInitiative(); this.voice?.stop(); this.session?.clear(); this.coreSession?.reset(); });
     ipcMain.handle('dialogue:voice', (event, enabled: unknown) => {
       requireOwner(event);
       if (!options.canOpen() || !this.win?.isVisible() || typeof enabled !== 'boolean') return false;
@@ -152,6 +176,14 @@ export class DialogueWindowController {
     });
     ipcMain.handle('dialogue:voice-stop', event => { requireOwner(event); this.interruptInitiative(); this.voice?.stop(); });
     ipcMain.handle('dialogue:manual-activity', event => { requireOwner(event); this.interruptInitiative(); this.markManualActivity(); });
+    ipcMain.handle('dialogue:composer', (event, active: unknown) => {
+      requireOwner(event);
+      if (active === false) { this.relaxComposer(); return; }
+      // The local composer reports only whether it has focus. A delayed focus
+      // report cannot make the avatar attend to an inactive conversation.
+      if (active === true && this.win?.isFocused() && this.phase !== 'thinking' && this.phase !== 'speaking'
+          && performance.now() >= this.listenAfter) this.present('listening');
+    });
     ipcMain.handle('dialogue:initiative', (event, kind: unknown, value: unknown) => {
       requireOwner(event);
       if ((kind !== 'display' && kind !== 'speak' && kind !== 'model') || typeof value !== 'boolean') return false;
@@ -192,8 +224,53 @@ export class DialogueWindowController {
   }
 
   window() { return this.win; }
-  stopVoice() { this.interruptInitiative(); this.voice?.setEnabled(false); }
+  stopVoice() { this.clearPresentation(); this.interruptInitiative(); this.voice?.setEnabled(false); }
   snapshot() { return this.session ? this.decorate(this.session.snapshot()) : null; }
+
+  facingFromAvatar(): DialoguePresentation['facing'] {
+    const win = this.win;
+    if (!win || win.isDestroyed()) return;
+    const chat = win.getBounds(), avatar = this.options.anchor();
+    const offset = chat.x + chat.width / 2 - (avatar.x + avatar.width / 2);
+    return Math.abs(offset) < 24 ? undefined : offset < 0 ? 'left' : 'right';
+  }
+
+  clearPresentation() {
+    this.spokenPresentation = null;
+    this.present('idle');
+  }
+
+  private relaxComposer() {
+    if (this.phase === 'listening') this.present('idle');
+  }
+
+  private present(phase: DialoguePresentation['phase'], reaction: DesktopReaction | null = null) {
+    if (phase !== 'idle' && (!this.win?.isVisible() || !this.options.canPresent())) return;
+    const now = performance.now();
+    // Active editing may extend attention without keeping it awake after the
+    // last input. Repeated keystrokes do not repeatedly animate the avatar.
+    const renewListening = phase === 'listening' && now - this.lastPhaseAt >= PHASE_LIMIT_MS.listening - 2000;
+    if (phase !== 'idle' && phase === this.phase && !reaction && !renewListening) return;
+    this.phase = phase;
+    this.lastPhaseAt = now;
+    // Restoring the composer caret after Send must not interrupt the reply cue.
+    this.listenAfter = now + (phase === 'responding' || phase === 'settling' ? PHASE_LIMIT_MS[phase] : 0);
+    this.options.onPresentation?.({ phase, reaction, expires: Date.now() + 520,
+      ...(phase !== 'idle' && { facing: this.facingFromAvatar() }) });
+  }
+
+  private presentSpeech(event: import('./dialogue-voice.mjs').PlaybackEvent) {
+    const cue = this.spokenPresentation;
+    if (!cue) return;
+    if (event === 'started') {
+      cue.started = true;
+      this.present('speaking', cue.reaction);
+      return;
+    }
+    this.spokenPresentation = null;
+    if (event === 'failed' && !cue.started) this.present('responding', cue.reaction);
+    else this.present(event === 'stopped' ? 'idle' : 'settling');
+  }
 
   private emitInitiative() {
     if (this.win && !this.win.isDestroyed() && this.session) this.win.webContents.send('dialogue:changed', this.snapshot());
@@ -357,6 +434,7 @@ export class DialogueWindowController {
 
   private createSession(win: BrowserWindow) {
     const provider = this.provider;
+    let wasPending = false;
     const session = createDialogueSession({
       provider,
       reply: provider === 'adaptive-core' ? this.coreSession?.reply
@@ -365,6 +443,12 @@ export class DialogueWindowController {
         : provider === 'openai' ? OPENAI_DIALOGUE.replyTimeoutMs : undefined,
       onChange: snapshot => {
         if (this.win !== win || win.isDestroyed() || this.session !== session) return;
+        const pending = snapshot.status === 'pending';
+        if (pending && !wasPending) {
+          this.spokenPresentation = null;
+          this.present('thinking');
+        } else if (snapshot.status === 'error') this.clearPresentation();
+        wasPending = pending;
         this.sustainManualActivity(snapshot.status === 'pending', win);
         win.webContents.send('dialogue:changed', this.decorate(snapshot));
       },
@@ -374,7 +458,12 @@ export class DialogueWindowController {
       },
       onCommitted: (text, reaction, speech, initiative) => {
         if (this.win !== win || win.isDestroyed() || !win.isVisible() || this.session !== session || !this.options.canOpen()) return;
-        this.options.onReply?.(provider, reaction);
+        // Movement/hiding may retire presentation while the text reply remains
+        // valid. Only a still-owned turn may add a response cue to that reply.
+        if (this.phase === 'thinking') {
+          if (this.voice?.snapshot().enabled) this.spokenPresentation = { reaction, started: false };
+          else this.present('responding', reaction);
+        }
         if (initiative) this.armInitiative(initiative);
         void this.voice?.speak(text, speech);
       },
@@ -382,25 +471,39 @@ export class DialogueWindowController {
     return session;
   }
 
+  private setView(view: DialogueView, contentHeight: number): boolean {
+    const win = this.win;
+    if (!win || win.isDestroyed()) return false;
+    const previous = this.view;
+    const area = this.options.area(), current = win.getBounds();
+    this.view = view;
+    if (view === 'full' && previous === 'full') return true;
+    const zoom = win.webContents.getZoomFactor();
+    const height = Math.round(Math.max(COMPACT_MIN_HEIGHT, Math.min(COMPACT_MAX_HEIGHT, contentHeight * zoom)));
+    const compactSize = { width: COMPACT_WIDTH, height, nearFace: true };
+    // Mode changes re-anchor once, while reply height changes stay at their
+    // current x/y except as needed to keep the whole composer on screen.
+    const bounds = dialogueBounds(area, this.options.anchor(), view === 'full' ? FULL_SIZE : compactSize,
+      previous === view ? current : null);
+    if (previous !== view) win.setMinimumSize(Math.min(280, area.width), Math.min(view === 'full' ? 320 : COMPACT_MIN_HEIGHT, area.height));
+    if (current.x !== bounds.x || current.y !== bounds.y || current.width !== bounds.width || current.height !== bounds.height) win.setBounds(bounds);
+    return true;
+  }
+
   open() {
     if (!this.options.canOpen()) return;
     if (this.win && !this.win.isDestroyed()) {
       const area = this.options.area(), current = this.win.getBounds();
-      const width = Math.min(current.width, area.width), height = Math.min(current.height, area.height);
-      const x = Math.max(area.x, Math.min(current.x, area.x + area.width - width));
-      const y = Math.max(area.y, Math.min(current.y, area.y + area.height - height));
-      this.win.setBounds({ x, y, width, height });
+      this.win.setBounds(dialogueBounds(area, this.options.anchor(), current, current));
       this.win.showInactive();
       return;
     }
-    const area = this.options.area(), anchor = this.options.anchor();
-    const width = Math.min(380, area.width), height = Math.min(420, area.height);
-    const left = anchor.x - width - 12;
-    const x = Math.max(area.x, Math.min(left >= area.x ? left : anchor.x + anchor.width + 12, area.x + area.width - width));
-    const y = Math.max(area.y, Math.min(anchor.y + anchor.height - height, area.y + area.height - height));
+    const area = this.options.area();
+    this.view = 'compact';
+    const bounds = dialogueBounds(area, this.options.anchor(), { width: COMPACT_WIDTH, height: COMPACT_MIN_HEIGHT, nearFace: true });
     const win = new BrowserWindow({
-      x, y, width, height, minWidth: Math.min(320, width), minHeight: Math.min(320, height),
-      title: 'しずくとの会話', show: false, backgroundColor: '#f8fbff', icon: this.options.icon,
+      ...bounds, minWidth: Math.min(280, area.width), minHeight: Math.min(COMPACT_MIN_HEIGHT, area.height),
+      title: 'しずくとの会話', show: false, frame: false, backgroundColor: '#f9fbfa', icon: this.options.icon,
       autoHideMenuBar: true, maximizable: false, minimizable: false, fullscreenable: false,
       webPreferences: { preload: this.options.preload, nodeIntegration: false, contextIsolation: true, sandbox: true, spellcheck: false },
     });
@@ -455,6 +558,7 @@ export class DialogueWindowController {
         if (kind === 'manual') this.scheduleInitiative();
         else if (this.initiativeJob) this.retireInitiative(this.initiativeJob);
       },
+      onPlayback: (kind, event) => { if (kind === 'manual' && this.win === win) this.presentSpeech(event); },
       onMouth: (vowel: string | null, weight: number) => { this.options.onMouth?.(vowel, weight); },
     });
     this.voice = voice;
@@ -465,6 +569,7 @@ export class DialogueWindowController {
     const session = this.createSession(win);
     this.session = session;
     const release = () => {
+      if (this.win === win) this.clearPresentation();
       voice.dispose();
       session.dispose();
       if (this.win === win) {
@@ -472,7 +577,6 @@ export class DialogueWindowController {
         this.stopManualHeartbeat();
         this.activity?.abort(); this.activity = null;
         this.confirmSilence = null;
-        this.options.onCancelPresentation?.();
         this.session?.dispose();
         ++this.switchVersion;
         this.coreSession?.reset(); this.coreSession = null; this.coreBinding = null; this.coreNeedsReconnect = false;
@@ -481,18 +585,20 @@ export class DialogueWindowController {
     };
     win.on('close', release);
     win.on('closed', release);
-    win.on('hide', () => { if (this.win === win) { this.interruptInitiative(); this.stopManualHeartbeat(); this.activity?.abort(); voice.setEnabled(false); } });
-    win.on('blur', () => { if (this.win === win) this.interruptInitiative(); });
+    win.on('hide', () => { if (this.win === win) { this.clearPresentation(); this.interruptInitiative(); this.stopManualHeartbeat(); this.activity?.abort(); voice.setEnabled(false); } });
+    win.on('blur', () => { if (this.win === win) { this.relaxComposer(); this.interruptInitiative(); } });
     // A stalled chat cannot process its own stop button. Close from main so
     // audio, outstanding replies and the renderer are released together.
     win.on('unresponsive', () => { if (this.win === win) this.close(); });
     win.webContents.on('render-process-gone', () => { if (this.win === win) this.close(); });
     // Reloading must not replay replies or retain an enabled audio session.
+    let initialNavigation = true;
     win.webContents.on('did-start-navigation', (_event, url, _inPlace, mainFrame) => {
-      if (mainFrame && this.win === win && url === this.options.url) {
+      if (mainFrame && !_inPlace && this.win === win && url === this.options.url) {
         this.interruptInitiative(false);
         this.initiativePrefs = INITIATIVE_OFF;
-        this.options.onCancelPresentation?.();
+        if (!initialNavigation) this.clearPresentation();
+        initialNavigation = false;
         this.voice?.setEnabled(false);
       }
     });
@@ -506,7 +612,7 @@ export class DialogueWindowController {
 
   close() {
     const win = this.win, session = this.session;
-    this.options.onCancelPresentation?.();
+    this.clearPresentation();
     this.interruptInitiative(false);
     this.voice?.dispose(); this.voice = null;
     this.stopManualHeartbeat();
